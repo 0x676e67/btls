@@ -94,6 +94,8 @@ use crate::ssl::error::InnerError;
 use crate::stack::{Stack, StackRef, Stackable};
 use crate::symm::CipherCtxRef;
 use crate::try_int;
+#[cfg(feature = "credential")]
+use crate::util::ForeignTypeRefExt;
 use crate::x509::store::{X509Store, X509StoreBuilder, X509StoreBuilderRef, X509StoreRef};
 use crate::x509::verify::X509VerifyParamRef;
 use crate::x509::{
@@ -1965,15 +1967,32 @@ impl SslContextBuilder {
     where
         M: PrivateKeyMethod,
     {
+        struct ContextPrivateKeyMethodSource;
+
+        impl callbacks::PrivateKeyMethodSource for ContextPrivateKeyMethodSource {
+            type Owner = SslContext;
+
+            fn get_owner(ssl: &SslRef) -> Option<Self::Owner> {
+                Some(ssl.ssl_context().to_owned())
+            }
+
+            fn get_callback<M>(owner: &Self::Owner) -> Option<&M>
+            where
+                M: PrivateKeyMethod,
+            {
+                owner.ex_data(SslContext::cached_ex_index::<M>())
+            }
+        }
+
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<M>(), method);
 
             ffi::SSL_CTX_set_private_key_method(
                 self.as_ptr(),
                 &ffi::SSL_PRIVATE_KEY_METHOD {
-                    sign: Some(callbacks::raw_sign::<M>),
-                    decrypt: Some(callbacks::raw_decrypt::<M>),
-                    complete: Some(callbacks::raw_complete::<M>),
+                    sign: Some(callbacks::raw_sign::<M, ContextPrivateKeyMethodSource>),
+                    decrypt: Some(callbacks::raw_decrypt::<M, ContextPrivateKeyMethodSource>),
+                    complete: Some(callbacks::raw_complete::<M, ContextPrivateKeyMethodSource>),
                 },
             );
         }
@@ -4724,6 +4743,22 @@ impl SslRef {
     #[corresponds(SSL_set_compliance_policy)]
     pub fn set_compliance_policy(&mut self, policy: CompliancePolicy) -> Result<(), ErrorStack> {
         unsafe { cvt_0i(ffi::SSL_set_compliance_policy(self.as_ptr(), policy.0)).map(|_| ()) }
+    }
+
+    /// Returns the credential selected for the current handshake.
+    ///
+    /// Returns `None` if there is no current handshake, credential selection has not completed, or
+    /// the handshake has completed and BoringSSL has released the handshake state.
+    ///
+    /// When using legacy context certificate APIs, this may return an internal BoringSSL credential
+    /// which has no application ex-data installed.
+    #[corresponds(SSL_get0_selected_credential)]
+    #[cfg(feature = "credential")]
+    #[must_use]
+    pub fn selected_credential(&self) -> Option<&SslCredentialRef> {
+        unsafe {
+            SslCredentialRef::from_const_ptr_opt(ffi::SSL_get0_selected_credential(self.as_ptr()))
+        }
     }
 
     /// Adds a credential.
