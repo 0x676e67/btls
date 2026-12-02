@@ -32,10 +32,10 @@ pub fn bench(criterion: &mut Criterion, target: BenchTarget) -> Result<(), BoxEr
     const OS: &str = std::env::consts::OS;
     const ARCH: &str = std::env::consts::ARCH;
 
-    let system = sysinfo::System::new_all();
+    let system = sysinfo::System::new_all().ok();
     let cpu_model = system
-        .cpus()
-        .first()
+        .as_ref()
+        .and_then(|system| system.cpus().first())
         .map_or("n/a", |cpu| cpu.brand().trim());
     let exact_framing = std::env::var_os(RELAXED_FRAMING).is_none();
     let reverse_order = std::env::var_os(REVERSE_ORDER).is_some();
