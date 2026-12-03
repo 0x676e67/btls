@@ -34,16 +34,13 @@ where
     let ssl_idx = X509StoreContext::ssl_idx().expect("BUG: store context ssl index missing");
     let verify_idx = SslContext::cached_ex_index::<F>();
 
-    let verify = ctx
+    let session_ctx = ctx
         .ex_data(ssl_idx)
         .expect("BUG: store context missing ssl")
-        .ssl_context()
+        .session_ctx();
+    let verify = session_ctx
         .ex_data(verify_idx)
         .expect("BUG: verify callback missing");
-
-    // SAFETY: The callback won't outlive the context it's associated with
-    // because there is no `X509StoreContextRef::ssl_mut(&mut self)` method.
-    let verify = unsafe { &*ptr::from_ref::<F>(verify) };
 
     c_int::from(verify(preverify_ok != 0, ctx))
 }
@@ -58,8 +55,8 @@ where
     let callback = |ssl: &mut SslRef| {
         let custom_verify_idx = SslContext::cached_ex_index::<F>();
 
-        let ssl_context = ssl.ssl_context().to_owned();
-        let callback = ssl_context
+        let session_ctx = ssl.session_ctx();
+        let callback = session_ctx
             .ex_data(custom_verify_idx)
             .expect("BUG: custom verify callback missing");
 
@@ -161,12 +158,13 @@ where
     };
 
     // Give the callback mutable slices into which it can write the identity and psk.
+    // SAFETY: BoringSSL passes its fixed-size, non-null PSK stack buffers.
     let identity_sl =
         unsafe { slice::from_raw_parts_mut(identity.cast::<u8>(), max_identity_len as usize) };
     let psk_sl = unsafe { slice::from_raw_parts_mut(psk, max_psk_len as usize) };
 
-    let ssl_context = ssl.ssl_context().to_owned();
-    let callback = ssl_context
+    let session_ctx = ssl.session_ctx();
+    let callback = session_ctx
         .ex_data(SslContext::cached_ex_index::<F>())
         .expect("BUG: psk callback missing");
 
@@ -202,10 +200,11 @@ where
     };
 
     // Give the callback mutable slices into which it can write the psk.
+    // SAFETY: BoringSSL passes its fixed-size, non-null PSK stack buffer.
     let psk_sl = unsafe { slice::from_raw_parts_mut(psk, max_psk_len as usize) };
 
-    let ssl_context = ssl.ssl_context().to_owned();
-    let callback = ssl_context
+    let session_ctx = ssl.session_ctx();
+    let callback = session_ctx
         .ex_data(SslContext::cached_ex_index::<F>())
         .expect("BUG: psk callback missing");
 
@@ -255,12 +254,13 @@ where
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
     let al = unsafe { &mut *al };
 
-    // SAFETY: We can make `callback` outlive `ssl` because it is a callback
-    // stored in the original context with which `ssl` was built. That
-    // original context is always stored as the session context in
-    // `Ssl::new` so it is always guaranteed to outlive the lifetime of
-    // this function's scope.
-    let callback = unsafe { &*(arg as *const F) };
+    // BoringSSL passes the argument associated with the context whose callback
+    // it selected. We set that argument to the context itself, which we retain
+    // in case the callback replaces it on SSL.
+    let context = unsafe { SslContextRef::from_ptr(arg.cast()) }.to_owned();
+    let callback = context
+        .ex_data(SslContext::cached_ex_index::<F>())
+        .expect("BUG: servername callback missing");
 
     let mut alert = SslAlert(*al);
 
@@ -303,8 +303,8 @@ where
     // SAFETY: btls provides valid inputs.
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
 
-    let ssl_context = ssl.ssl_context().to_owned();
-    let callback = ssl_context
+    let session_ctx = ssl.session_ctx();
+    let callback = session_ctx
         .ex_data::<F>(SslContext::cached_ex_index::<F>())
         .expect("expected session resumption callback");
 
@@ -349,6 +349,7 @@ where
 {
     // SAFETY: btls provides valid inputs.
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
+    // SAFETY: BoringSSL validates that the ALPN protocol list is non-empty.
     let protos = unsafe { slice::from_raw_parts(inbuf, inlen as usize) };
     let out = unsafe { &mut *out };
     let outlen = unsafe { &mut *outlen };
@@ -440,16 +441,10 @@ where
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
     let session = unsafe { SslSession::from_ptr(session) };
 
-    let callback = ssl
-        .ex_data(*SESSION_CTX_INDEX)
-        .expect("BUG: session context missing")
+    let session_ctx = ssl.session_ctx();
+    let callback = session_ctx
         .ex_data(SslContext::cached_ex_index::<F>())
         .expect("BUG: new session callback missing");
-
-    // SAFETY: We can make `callback` outlive `ssl` because it is a callback
-    // stored in the session context set in `Ssl::new` so it is always
-    // guaranteed to outlive the lifetime of this function's scope.
-    let callback = unsafe { &*ptr::from_ref::<F>(callback) };
 
     callback(ssl, session);
 
@@ -521,19 +516,14 @@ where
 {
     // SAFETY: btls provides valid inputs.
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
+    // SAFETY: BoringSSL does not invoke the callback for an empty session ID.
     let data = unsafe { slice::from_raw_parts(data, len as usize) };
     let copy = unsafe { &mut *copy };
 
-    let callback = ssl
-        .ex_data(*SESSION_CTX_INDEX)
-        .expect("BUG: session context missing")
+    let session_ctx = ssl.session_ctx();
+    let callback = session_ctx
         .ex_data(SslContext::cached_ex_index::<F>())
         .expect("BUG: get session callback missing");
-
-    // SAFETY: We can make `callback` outlive `ssl` because it is a callback
-    // stored in the session context set in `Ssl::new` so it is always
-    // guaranteed to outlive the lifetime of this function's scope.
-    let callback = unsafe { &*ptr::from_ref::<F>(callback) };
 
     match callback(ssl, data) {
         Ok(Some(session)) => {
@@ -564,7 +554,7 @@ where
     callback(ssl, &line);
 }
 
-pub(super) unsafe extern "C" fn raw_sign<M>(
+pub(super) unsafe extern "C" fn raw_sign<M, S>(
     ssl: *mut ffi::SSL,
     out: *mut u8,
     out_len: *mut usize,
@@ -575,8 +565,9 @@ pub(super) unsafe extern "C" fn raw_sign<M>(
 ) -> ffi::ssl_private_key_result_t
 where
     M: PrivateKeyMethod,
+    S: PrivateKeyMethodSource,
 {
-    // SAFETY: btls provides valid inputs.
+    // SAFETY: BoringSSL passes a span backed by the handshake buffer.
     let input = unsafe { slice::from_raw_parts(in_, in_len) };
 
     let signature_algorithm = SslSignatureAlgorithm(signature_algorithm);
@@ -586,10 +577,10 @@ where
     };
 
     // SAFETY: btls provides valid inputs.
-    unsafe { raw_private_key_callback(ssl, out, out_len, max_out, callback) }
+    unsafe { raw_private_key_callback::<M, S>(ssl, out, out_len, max_out, callback) }
 }
 
-pub(super) unsafe extern "C" fn raw_decrypt<M>(
+pub(super) unsafe extern "C" fn raw_decrypt<M, S>(
     ssl: *mut ffi::SSL,
     out: *mut u8,
     out_len: *mut usize,
@@ -599,17 +590,18 @@ pub(super) unsafe extern "C" fn raw_decrypt<M>(
 ) -> ffi::ssl_private_key_result_t
 where
     M: PrivateKeyMethod,
+    S: PrivateKeyMethodSource,
 {
-    // SAFETY: btls provides valid inputs.
+    // SAFETY: BoringSSL passes a span backed by the handshake buffer.
     let input = unsafe { slice::from_raw_parts(in_, in_len) };
 
     let callback = |method: &M, ssl: &mut _, output: &mut _| method.decrypt(ssl, input, output);
 
     // SAFETY: btls provides valid inputs.
-    unsafe { raw_private_key_callback(ssl, out, out_len, max_out, callback) }
+    unsafe { raw_private_key_callback::<M, S>(ssl, out, out_len, max_out, callback) }
 }
 
-pub(super) unsafe extern "C" fn raw_complete<M>(
+pub(super) unsafe extern "C" fn raw_complete<M, S>(
     ssl: *mut ffi::SSL,
     out: *mut u8,
     out_len: *mut usize,
@@ -617,12 +609,13 @@ pub(super) unsafe extern "C" fn raw_complete<M>(
 ) -> ffi::ssl_private_key_result_t
 where
     M: PrivateKeyMethod,
+    S: PrivateKeyMethodSource,
 {
     // SAFETY: btls provides valid inputs.
-    unsafe { raw_private_key_callback::<M>(ssl, out, out_len, max_out, M::complete) }
+    unsafe { raw_private_key_callback::<M, S>(ssl, out, out_len, max_out, M::complete) }
 }
 
-unsafe fn raw_private_key_callback<M>(
+unsafe fn raw_private_key_callback<M, S>(
     ssl: *mut ffi::SSL,
     out: *mut u8,
     out_len: *mut usize,
@@ -631,16 +624,16 @@ unsafe fn raw_private_key_callback<M>(
 ) -> ffi::ssl_private_key_result_t
 where
     M: PrivateKeyMethod,
+    S: PrivateKeyMethodSource,
 {
     // SAFETY: btls provides valid inputs.
     let ssl = unsafe { SslRef::from_ptr_mut(ssl) };
+    // SAFETY: BoringSSL allocates this buffer from a positive private-key size.
     let output = unsafe { slice::from_raw_parts_mut(out, max_out) };
     let out_len = unsafe { &mut *out_len };
 
-    let ssl_context = ssl.ssl_context().to_owned();
-    let method = ssl_context
-        .ex_data(SslContext::cached_ex_index::<M>())
-        .expect("BUG: private key method missing");
+    let owner = S::get_owner(ssl).expect("BUG: private key method owner missing");
+    let method = S::get_callback::<M>(&owner).expect("BUG: private key method missing");
 
     match callback(method, ssl, output) {
         Ok(written) => {
@@ -652,6 +645,16 @@ where
         }
         Err(err) => err.0,
     }
+}
+
+pub(super) trait PrivateKeyMethodSource {
+    type Owner;
+
+    fn get_owner(ssl: &SslRef) -> Option<Self::Owner>;
+
+    fn get_callback<M>(owner: &Self::Owner) -> Option<&M>
+    where
+        M: PrivateKeyMethod;
 }
 
 pub(super) unsafe extern "C" fn raw_info_callback<F>(
@@ -704,6 +707,7 @@ where
         .ex_data(SslContext::cached_ex_index::<C>())
         .expect("BUG: certificate compression missed");
 
+    // SAFETY: BoringSSL passes a span backed by the certificate message.
     let input_slice = unsafe { slice::from_raw_parts(input, input_len) };
     let mut writer = CryptoByteBuilder::from_ptr(out);
     if compressor.compress(input_slice, &mut writer).is_err() {
@@ -739,6 +743,7 @@ where
         return 0;
     };
 
+    // SAFETY: BoringSSL passes a span backed by the compressed certificate message.
     let input_slice = unsafe { slice::from_raw_parts(input, input_len) };
 
     if compressor
@@ -791,9 +796,15 @@ impl<'a> CryptoBufferBuilder<'a> {
     fn with_capacity(capacity: usize) -> Result<CryptoBufferBuilder<'a>, ErrorStack> {
         let mut data: *mut u8 = ptr::null_mut();
         let buffer = unsafe { crate::cvt_p(ffi::CRYPTO_BUFFER_alloc(&mut data, capacity))? };
+        let data = if capacity == 0 {
+            &mut []
+        } else {
+            // SAFETY: a successful non-empty allocation provides `capacity` writable bytes.
+            unsafe { slice::from_raw_parts_mut(data, capacity) }
+        };
         Ok(CryptoBufferBuilder {
             buffer,
-            cursor: std::io::Cursor::new(unsafe { slice::from_raw_parts_mut(data, capacity) }),
+            cursor: std::io::Cursor::new(data),
         })
     }
 

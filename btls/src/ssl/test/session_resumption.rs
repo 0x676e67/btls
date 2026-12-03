@@ -7,7 +7,10 @@ use crate::ssl::test::MessageDigest;
 use crate::ssl::ClientSession;
 use crate::ssl::ConnectConfiguration;
 use crate::ssl::HmacCtxRef;
+use crate::ssl::Ssl;
 use crate::ssl::SslConnector;
+use crate::ssl::SslContext;
+use crate::ssl::SslFiletype;
 use crate::ssl::SslMethod;
 use crate::ssl::SslRef;
 use crate::ssl::SslSession;
@@ -22,7 +25,7 @@ use crate::x509::extension::SubjectAlternativeName;
 use crate::x509::{X509Name, X509};
 use std::fs;
 use std::io::Read;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,6 +69,65 @@ fn resume_session() {
     let ssl_stream_2 = ssl_builder.connect();
 
     assert!(ssl_stream_2.ssl().session_reused());
+}
+
+#[test]
+fn ticket_key_callback_uses_initial_context_after_context_swap() {
+    #[allow(clippy::type_complexity)]
+    fn callback(
+        called: &Arc<AtomicBool>,
+    ) -> Box<
+        dyn Fn(
+                &SslRef,
+                &mut [u8; 16],
+                &mut [u8; crate::ffi::EVP_MAX_IV_LENGTH as usize],
+                &mut CipherCtxRef,
+                &mut HmacCtxRef,
+                bool,
+            ) -> TicketKeyCallbackResult
+            + Send
+            + Sync,
+    > {
+        let called = called.clone();
+        Box::new(move |_, _, _, _, _, _| {
+            called.store(true, Ordering::SeqCst);
+            TicketKeyCallbackResult::Error
+        })
+    }
+
+    let mut server = Server::builder();
+    let initial_called = Arc::new(AtomicBool::new(false));
+    unsafe {
+        server
+            .ctx()
+            .set_ticket_key_callback(callback(&initial_called));
+    }
+
+    let mut replacement_context = SslContext::builder(SslMethod::tls()).unwrap();
+    replacement_context
+        .set_certificate_chain_file("test/cert.pem")
+        .unwrap();
+    replacement_context
+        .set_private_key_file("test/key.pem", SslFiletype::PEM)
+        .unwrap();
+    let replacement_called = Arc::new(AtomicBool::new(false));
+    unsafe {
+        replacement_context.set_ticket_key_callback(callback(&replacement_called));
+    }
+    let replacement_context = replacement_context.build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_context).unwrap());
+    server.should_error();
+
+    let server = server.build();
+    let client_context = SslContext::builder(SslMethod::tls()).unwrap().build();
+    Ssl::new(&client_context)
+        .unwrap()
+        .connect(server.connect_tcp())
+        .unwrap();
+    drop(server);
+
+    assert!(initial_called.load(Ordering::SeqCst));
+    assert!(!replacement_called.load(Ordering::SeqCst));
 }
 
 #[test]
