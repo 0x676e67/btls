@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 0x676e67 <gngppz@gmail.com>
+Date: Fri, 4 Dec 2026 17:00:00 +0800
+Subject: [PATCH 15/15] boringssl: skip global OBJ lock when no dynamic OIDs exist
+
+Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+OBJ_obj2nid, OBJ_sn2nid, OBJ_ln2nid, and OBJ_nid2obj unconditionally acquire
+global_added_lock for reading before consulting the built-in tables, even when
+OBJ_create has never been called and all dynamic tables are null. Because
+obj_add_object is the sole writer and OBJ_cleanup is a no-op, track dynamic
+insertions with a monotonic Atomic<bool> so lookups skip global_added_lock on
+the common path while preserving exact override precedence once OBJ_create runs.
+---
+ crypto/obj/obj.cc      | 12 +++++---
+ crypto/obj/obj_test.cc | 75 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+), 4 deletions(-)
+
+diff --git a/crypto/obj/obj.cc b/crypto/obj/obj.cc
+index 98b4745c7..91f702079 100644
+--- a/crypto/obj/obj.cc
++++ b/crypto/obj/obj.cc
+@@ -47,6 +47,9 @@ static LHASH_OF(ASN1_OBJECT) *global_added_by_data = nullptr;
+ static LHASH_OF(ASN1_OBJECT) *global_added_by_nid = nullptr;
+ static LHASH_OF(ASN1_OBJECT) *global_added_by_short_name = nullptr;
+ static LHASH_OF(ASN1_OBJECT) *global_added_by_long_name = nullptr;
++// Set once `obj_add_object` inserts into the dynamic tables above. Because
++// `OBJ_cleanup` is a no-op, lookups can skip `global_added_lock` while false.
++static Atomic<bool> global_has_added = false;
+ 
+ static StaticMutex global_next_nid_lock;
+ static unsigned global_next_nid = NUM_NID;
+@@ -151,7 +154,7 @@ int OBJ_obj2nid(const ASN1_OBJECT *obj) {
+     return obj->nid;
+   }
+ 
+-  {
++  if (global_has_added.load()) {
+     MutexReadLock lock(&global_added_lock);
+     if (global_added_by_data != nullptr) {
+       ASN1_OBJECT *match = lh_ASN1_OBJECT_retrieve(global_added_by_data, obj);
+@@ -195,7 +198,7 @@ static int short_name_cmp(const void *key, const void *element) {
+ }
+ 
+ int OBJ_sn2nid(const char *short_name) {
+-  {
++  if (global_has_added.load()) {
+     MutexReadLock lock(&global_added_lock);
+     if (global_added_by_short_name != nullptr) {
+       ASN1_OBJECT templ;
+@@ -229,7 +232,7 @@ static int long_name_cmp(const void *key, const void *element) {
+ }
+ 
+ int OBJ_ln2nid(const char *long_name) {
+-  {
++  if (global_has_added.load()) {
+     MutexReadLock lock(&global_added_lock);
+     if (global_added_by_long_name != nullptr) {
+       ASN1_OBJECT templ;
+@@ -294,7 +297,7 @@ ASN1_OBJECT *OBJ_nid2obj(int nid) {
+     return (ASN1_OBJECT *)obj;
+   }
+ 
+-  {
++  if (global_has_added.load()) {
+     MutexReadLock lock(&global_added_lock);
+     if (global_added_by_nid != nullptr) {
+       ASN1_OBJECT templ;
+@@ -479,6 +482,7 @@ static int obj_add_object(ASN1_OBJECT *obj) {
+   if (obj->ln != nullptr) {
+     ok &= lh_ASN1_OBJECT_insert(global_added_by_long_name, &old_object, obj);
+   }
++  global_has_added.store(true);
+   return ok;
+ }
+ 
+diff --git a/crypto/obj/obj_test.cc b/crypto/obj/obj_test.cc
+index 9e54ff8fa..389aee2aa 100644
+--- a/crypto/obj/obj_test.cc
++++ b/crypto/obj/obj_test.cc
+@@ -21,6 +21,11 @@
+ 
+ #include "../internal.h"
+ 
++#if defined(OPENSSL_THREADS)
++#include <thread>
++#include <vector>
++#endif
++
+ 
+ BSSL_NAMESPACE_BEGIN
+ namespace {
+@@ -204,5 +209,75 @@ TEST(ObjTest, TestObj2Txt) {
+   ASSERT_EQ(-1, OBJ_obj2txt(nullptr, 0, obj.get(), 0));
+ }
+ 
++TEST(ObjTest, CreateAndLookup) {
++  // 1.2.840.113554.4.1.72585.1010 (https://davidben.net/oid).
++  static const char kText[] = "1.2.840.113554.4.1.72585.1010";
++  static const char kShortName[] = "btls-test-sn-1010";
++  static const char kLongName[] = "btls-test-ln-1010";
++  static const uint8_t kDER[] = {
++      0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x04,
++      0x01, 0x84, 0xb7, 0x09, 0x87, 0x72,
++  };
++  static const uint8_t kSHA256RSA[] = {
++      0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
++  };
++
++  CBS cbs;
++  CBS_init(&cbs, kDER, sizeof(kDER));
++  EXPECT_EQ(NID_undef, OBJ_cbs2nid(&cbs));
++  EXPECT_EQ(NID_undef, OBJ_sn2nid(kShortName));
++  EXPECT_EQ(NID_undef, OBJ_ln2nid(kLongName));
++
++#if defined(OPENSSL_THREADS)
++  Atomic<bool> stop = false;
++  std::vector<std::thread> readers;
++  for (int i = 0; i < 4; i++) {
++    readers.emplace_back([&] {
++      while (!stop.load()) {
++        CBS builtin;
++        CBS_init(&builtin, kSHA256RSA, sizeof(kSHA256RSA));
++        EXPECT_EQ(NID_sha256WithRSAEncryption, OBJ_cbs2nid(&builtin));
++        EXPECT_EQ(NID_sha256WithRSAEncryption, OBJ_sn2nid("RSA-SHA256"));
++        EXPECT_EQ(NID_sha256WithRSAEncryption,
++                  OBJ_ln2nid("sha256WithRSAEncryption"));
++
++        CBS custom;
++        CBS_init(&custom, kDER, sizeof(kDER));
++        (void)OBJ_cbs2nid(&custom);
++        (void)OBJ_sn2nid(kShortName);
++        (void)OBJ_ln2nid(kLongName);
++      }
++    });
++  }
++#endif
++
++  int nid = OBJ_create(kText, kShortName, kLongName);
++#if defined(OPENSSL_THREADS)
++  stop.store(true);
++  for (auto &t : readers) {
++    t.join();
++  }
++#endif
++
++  ASSERT_NE(NID_undef, nid);
++  CBS_init(&cbs, kDER, sizeof(kDER));
++  EXPECT_EQ(nid, OBJ_cbs2nid(&cbs));
++  EXPECT_EQ(nid, OBJ_sn2nid(kShortName));
++  EXPECT_EQ(nid, OBJ_ln2nid(kLongName));
++  EXPECT_EQ(nid, OBJ_txt2nid(kText));
++  EXPECT_EQ(nid, OBJ_txt2nid(kShortName));
++  EXPECT_EQ(nid, OBJ_txt2nid(kLongName));
++
++  const ASN1_OBJECT *obj = OBJ_nid2obj(nid);
++  ASSERT_NE(nullptr, obj);
++  EXPECT_EQ(nid, OBJ_obj2nid(obj));
++  EXPECT_STREQ(kShortName, OBJ_nid2sn(nid));
++  EXPECT_STREQ(kLongName, OBJ_nid2ln(nid));
++
++  CBS builtin;
++  CBS_init(&builtin, kSHA256RSA, sizeof(kSHA256RSA));
++  EXPECT_EQ(NID_sha256WithRSAEncryption, OBJ_cbs2nid(&builtin));
++}
++
+ }  // namespace
+ BSSL_NAMESPACE_END
