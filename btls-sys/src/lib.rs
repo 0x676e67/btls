@@ -47,6 +47,9 @@ pub use generated::{SSL_CTX_set_ech_grease_callback, SSL_set_ech_grease_callback
 #[cfg(not(feature = "fips"))]
 pub use generated::SSL_open_app_data; // your include path is incorrect or has a version of boringssl without patch 0014 (open-app-data)
 
+#[cfg(not(feature = "fips"))]
+pub use generated::{BSSL_PKI_TRUST_STORE_new, BSSL_PKI_verify_server_cert_buffers}; // your include path is incorrect or has a version of boringssl without patch 0015 (pki-c-api)
+
 pub use generated::*;
 #[cfg(target_pointer_width = "64")]
 pub type BN_ULONG = u64;

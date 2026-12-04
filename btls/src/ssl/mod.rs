@@ -122,6 +122,8 @@ pub use self::ech_grease::{
     EchGreaseAead, EchGreaseParameters, EchGreaseRounding, EchGreaseSizeInfo,
 };
 pub use self::error::{Error, ErrorCode, HandshakeError};
+#[cfg(not(feature = "fips"))]
+pub use self::pki::{PkiSignatureCache, PkiTrustStore, PkiTrustStoreBuilder, PkiVerifyError};
 pub use self::quic::{QuicEncryptionLevel, QuicMethod, QuicMethodError};
 
 use self::connector::earliest_not_after;
@@ -138,6 +140,8 @@ mod ech;
 mod ech_grease;
 mod error;
 mod mut_only;
+#[cfg(not(feature = "fips"))]
+mod pki;
 mod quic;
 #[cfg(test)]
 mod test;
@@ -1239,6 +1243,8 @@ impl SslContextBuilder {
     #[corresponds(SSL_CTX_set_verify)]
     pub fn set_verify(&mut self, mode: SslVerifyMode) {
         self.ctx.check_x509();
+        #[cfg(not(feature = "fips"))]
+        self.replace_ex_data(*pki::PKI_VERIFY_ENABLED_INDEX, false);
 
         unsafe {
             ffi::SSL_CTX_set_verify(self.as_ptr(), c_int::from(mode.bits()), None);
@@ -1277,6 +1283,8 @@ impl SslContextBuilder {
         F: Fn(bool, &mut X509StoreContextRef) -> bool + 'static + Sync + Send,
     {
         self.ctx.check_x509();
+        #[cfg(not(feature = "fips"))]
+        self.replace_ex_data(*pki::PKI_VERIFY_ENABLED_INDEX, false);
 
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
@@ -1307,6 +1315,9 @@ impl SslContextBuilder {
     where
         F: Fn(&mut SslRef) -> Result<(), SslVerifyError> + 'static + Sync + Send,
     {
+        #[cfg(not(feature = "fips"))]
+        self.replace_ex_data(*pki::PKI_VERIFY_ENABLED_INDEX, false);
+
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
             ffi::SSL_CTX_set_custom_verify(
@@ -1315,6 +1326,20 @@ impl SslContextBuilder {
                 Some(raw_custom_verify::<F>),
             );
         }
+    }
+
+    /// Configures certificate verification using BoringSSL's `libpki` verifier.
+    ///
+    /// This replaces the legacy `X509_STORE` verification callback with `store` and its optional
+    /// [`PkiSignatureCache`]. It works with both [`SslMethod::tls`] and
+    /// [`SslMethod::tls_with_buffer`]. Connections must be created through
+    /// [`ConnectConfiguration::into_ssl`]; mutating [`SslRef::verify_param_mut`] causes
+    /// verification to fail closed so unapplied `X509_VERIFY_PARAM` constraints are never ignored.
+    #[cfg(not(feature = "fips"))]
+    pub fn set_pki_trust_store(&mut self, store: &PkiTrustStore) {
+        let store = store.clone();
+        self.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| store.verify_ssl(ssl));
+        self.replace_ex_data(*pki::PKI_VERIFY_ENABLED_INDEX, true);
     }
 
     /// Configures whether resumed client sessions use the custom verification callback.
@@ -3384,8 +3409,6 @@ impl fmt::Debug for SslRef {
             builder.field("verify_result", &self.verify_result());
         }
 
-        builder.field("verify_result", &self.verify_result());
-
         builder.finish()
     }
 }
@@ -4073,6 +4096,15 @@ impl SslRef {
     #[corresponds(SSL_get0_param)]
     pub fn verify_param_mut(&mut self) -> &mut X509VerifyParamRef {
         self.ssl_context().check_x509();
+        #[cfg(not(feature = "fips"))]
+        if self
+            .ssl_context()
+            .ex_data(*pki::PKI_VERIFY_ENABLED_INDEX)
+            .copied()
+            .unwrap_or(false)
+        {
+            self.set_ex_data(*pki::PKI_VERIFY_PEER_INDEX, pki::PkiVerifyPeer::Custom);
+        }
 
         unsafe { X509VerifyParamRef::from_ptr_mut(ffi::SSL_get0_param(self.as_ptr())) }
     }

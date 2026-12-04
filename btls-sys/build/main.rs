@@ -550,6 +550,7 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
             "0012-boringssl-cheap-error-reset.patch",
             "0013-ech-grease-payload-policy.patch",
             "0014-boringssl-open-app-data.patch",
+            "0015-boringssl-pki-c-api.patch",
         ] {
             println!("cargo:warning=applying {patch_name} to boringssl");
             apply_patch(config, patch_name)?;
@@ -673,6 +674,9 @@ fn build_boringssl_or_get_prebuilt(config: &Config) -> &Path {
         cache::apply(config, &mut cfg);
 
         cfg.build_target("ssl").build();
+        if !config.features.fips {
+            cfg.build_target("pki").build();
+        }
         let path = cfg.build_target("crypto").build();
         let build_dir = path.join("build");
         if build_dir.exists() {
@@ -703,6 +707,7 @@ fn get_cpp_runtime_lib(config: &Config) -> Option<String> {
 ///
 ///   - `lib/libcrypto.a`
 ///   - `lib/libssl.a`
+///   - `lib/libpki.a` (if FIPS is disabled)
 ///   - `lib/bcm.o` (if FIPS is enabled)
 ///   - `include/openssl/...` (patched headers)
 fn install_artifacts(
@@ -721,7 +726,10 @@ fn install_artifacts(
     let lib_dir = install_dir.join("lib");
     fs::create_dir(&lib_dir)?;
 
-    for lib in ["libcrypto.a", "libssl.a", "bcm.o"] {
+    for lib in ["libcrypto.a", "libssl.a", "libpki.a", "bcm.o"] {
+        if config.features.fips && lib == "libpki.a" {
+            continue;
+        }
         if !config.features.fips && lib == "bcm.o" {
             continue;
         }
@@ -774,10 +782,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if config.features.prefix_symbols && config.env.path.is_none() {
             let bssl_dir = build_boringssl_or_get_prebuilt(&config);
             let msvc_subdir = msvc_lib_subdir(&config);
-            // libssl holds the C++ symbols that `prefix_symbols.h` cannot rename, so it
-            // needs the audit at least as much as libcrypto does.
-            let archives = ["crypto", "ssl"]
-                .into_iter()
+            // libssl and libpki hold the C++ symbols that `prefix_symbols.h` cannot rename,
+            // so they need the audit at least as much as libcrypto does.
+            let libraries: &[&str] = if config.features.fips {
+                &["crypto", "ssl"]
+            } else {
+                &["crypto", "ssl", "pki"]
+            };
+            let archives = libraries
+                .iter()
                 .map(|library| find_archive(bssl_dir, &config.target_env, msvc_subdir, library))
                 .collect::<io::Result<Vec<_>>>()?;
             audit_prefixed_symbols(
@@ -808,7 +821,7 @@ fn emit_link_directives(config: &Config) {
         if config.is_bazel || (config.features.is_fips_like() && config.env.path.is_some()) {
             &["lib"][..]
         } else {
-            &["lib", "crypto", "ssl", ""][..]
+            &["lib", "crypto", "ssl", "pki", ""][..]
         };
 
     for subdir in subdirs {
@@ -824,6 +837,9 @@ fn emit_link_directives(config: &Config) {
 
     if let Some(cpp_lib) = get_cpp_runtime_lib(config) {
         println!("cargo:rustc-link-lib={cpp_lib}");
+    }
+    if !config.features.fips {
+        println!("cargo:rustc-link-lib=static=pki");
     }
     println!("cargo:rustc-link-lib=static=crypto");
     println!("cargo:rustc-link-lib=static=ssl");
@@ -968,13 +984,24 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
         "srtp.h",
         "trust_token.h",
     ];
-    for (i, header) in must_have_headers.into_iter().chain(headers).enumerate() {
+    let pki_headers: &[&str] = if config.features.fips {
+        &[]
+    } else {
+        &["pki_c.h"]
+    };
+    let required_count = must_have_headers.len() + pki_headers.len();
+    for (i, header) in must_have_headers
+        .into_iter()
+        .chain(pki_headers.iter().copied())
+        .chain(headers)
+        .enumerate()
+    {
         let header_path = include_path.join("openssl").join(header);
         if header_path.exists() {
             builder = builder.header(header_path.to_str().unwrap());
         } else {
             let err = format!("'openssl/{header}' is missing from '{}'. The include path may be incorrect or contain an outdated version of OpenSSL/BoringSSL", include_path.display());
-            if i < must_have_headers.len() {
+            if i < required_count {
                 return Err(err.into());
             }
             println!("cargo::warning={err}");
