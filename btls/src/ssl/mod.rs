@@ -123,8 +123,10 @@ pub use self::ech_grease::{
 };
 pub use self::error::{Error, ErrorCode, HandshakeError};
 pub use self::quic::{QuicEncryptionLevel, QuicMethod, QuicMethodError};
+pub use self::verify_cache::CachedCertStore;
 
 use self::connector::earliest_not_after;
+use self::verify_cache::{VerifyPeer, VERIFY_CACHE_ENABLED_INDEX, VERIFY_PEER_INDEX};
 
 mod async_callbacks;
 mod bio;
@@ -141,6 +143,7 @@ mod mut_only;
 mod quic;
 #[cfg(test)]
 mod test;
+mod verify_cache;
 
 bitflags! {
     /// Options controlling the behavior of an `SslContext`.
@@ -1464,6 +1467,19 @@ impl SslContextBuilder {
     #[corresponds(SSL_CTX_set_cert_store)]
     pub fn set_cert_store_ref(&mut self, cert_store: &X509Store) {
         self.set_cert_store(cert_store.to_owned());
+    }
+
+    /// Replaces the context's certificate store with `cert_store` and caches successful
+    /// peer certificate chain verifications scoped to it.
+    ///
+    /// Connections created via [`ConnectConfiguration::into_ssl`] use the cache; connections
+    /// with custom per-connection verify parameters or verify callbacks fail closed to
+    /// [`SslRef::verify_peer_cert_chain`].
+    pub fn set_cached_cert_store(&mut self, cert_store: &CachedCertStore) {
+        self.set_cert_store(cert_store.store().to_owned());
+        self.replace_ex_data(*VERIFY_CACHE_ENABLED_INDEX, ());
+        let cache = Arc::clone(cert_store.cache());
+        self.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| cache.verify(ssl));
     }
 
     /// Controls read ahead behavior.
@@ -4072,6 +4088,13 @@ impl SslRef {
     /// Returns a mutable reference to the X509 verification configuration.
     #[corresponds(SSL_get0_param)]
     pub fn verify_param_mut(&mut self) -> &mut X509VerifyParamRef {
+        self.ssl_context().check_x509();
+        self.set_ex_data(*VERIFY_PEER_INDEX, VerifyPeer::Custom);
+
+        unsafe { X509VerifyParamRef::from_ptr_mut(ffi::SSL_get0_param(self.as_ptr())) }
+    }
+
+    pub(super) fn verify_param_mut_unchecked(&mut self) -> &mut X509VerifyParamRef {
         self.ssl_context().check_x509();
 
         unsafe { X509VerifyParamRef::from_ptr_mut(ffi::SSL_get0_param(self.as_ptr())) }
