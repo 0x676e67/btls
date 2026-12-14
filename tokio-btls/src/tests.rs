@@ -603,6 +603,23 @@ async fn buffer_cap_and_persistent_errors_preserve_consumed_prefix() {
 }
 
 #[tokio::test]
+async fn ssl_mut_changes_send_fragment_after_handshake() {
+    for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+        let (mut client, mut server) = tls_pair_with(version, None).await;
+        client.ssl_mut().set_max_send_fragment(512).unwrap();
+
+        let data = [7; 1024];
+        client.write_all(&data).await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(records(&client.get_ref().tap).len(), 2);
+
+        let mut received = [0; 1024];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, data);
+    }
+}
+
+#[tokio::test]
 async fn vectored_write_seals_full_records() {
     for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
         let (mut client, mut server) = tls_pair_with(version, None).await;
