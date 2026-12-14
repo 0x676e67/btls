@@ -94,6 +94,8 @@ use crate::ssl::error::InnerError;
 use crate::stack::{Stack, StackRef, Stackable};
 use crate::symm::CipherCtxRef;
 use crate::try_int;
+#[cfg(feature = "credential")]
+use crate::util::ForeignTypeRefExt;
 use crate::x509::store::{X509Store, X509StoreBuilder, X509StoreBuilderRef, X509StoreRef};
 use crate::x509::verify::X509VerifyParamRef;
 use crate::x509::{
@@ -1006,6 +1008,7 @@ pub fn select_next_proto<'a>(server: &'a [u8], client: &'a [u8]) -> Option<&'a [
         );
 
         if r == ffi::OPENSSL_NPN_NEGOTIATED {
+            // SAFETY: BoringSSL only negotiates a non-empty protocol from either input.
             Some(slice::from_raw_parts(out.cast_const(), outlen as usize))
         } else {
             None
@@ -1342,19 +1345,15 @@ impl SslContextBuilder {
         F: Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + 'static + Sync + Send,
     {
         unsafe {
-            // The SNI callback is somewhat unique in that the callback associated with the original
-            // context associated with an SSL can be used even if the SSL's context has been swapped
-            // out. When that happens, we wouldn't be able to look up the callback's state in the
-            // context's ex data. Instead, pass the pointer directly as the servername arg. It's
-            // still stored in ex data to manage the lifetime.
-
+            // The SNI callback is somewhat unique in that the callback associated with the
+            // original context may be used even if the SSL's context has been swapped out.
+            // BoringSSL passes the argument associated with the context whose callback it
+            // selected, preferring the current context and falling back to the original. Pass the
+            // context as that argument so `raw_sni` can look up callback state in the selected
+            // context and retain it throughout the invocation.
             let callback_index = SslContext::cached_ex_index::<F>();
-
             self.ctx.replace_ex_data(callback_index, callback);
-            let callback = self.ctx.ex_data(callback_index).unwrap();
-
-            let arg = ptr::from_ref(callback).cast_mut().cast();
-            ffi::SSL_CTX_set_tlsext_servername_arg(self.as_ptr(), arg);
+            ffi::SSL_CTX_set_tlsext_servername_arg(self.as_ptr(), self.as_ptr().cast());
             ffi::SSL_CTX_set_tlsext_servername_callback(self.as_ptr(), Some(raw_sni::<F>));
         }
     }
@@ -1965,17 +1964,33 @@ impl SslContextBuilder {
     where
         M: PrivateKeyMethod,
     {
+        struct ContextPrivateKeyMethodSource;
+
+        impl callbacks::PrivateKeyMethodSource for ContextPrivateKeyMethodSource {
+            type Owner = SslContext;
+
+            fn get_owner(ssl: &SslRef) -> Option<Self::Owner> {
+                Some(ssl.ssl_context().to_owned())
+            }
+
+            fn get_callback<M>(owner: &Self::Owner) -> Option<&M>
+            where
+                M: PrivateKeyMethod,
+            {
+                owner.ex_data(SslContext::cached_ex_index::<M>())
+            }
+        }
+
+        let table: &'static _ = &ffi::SSL_PRIVATE_KEY_METHOD {
+            sign: Some(callbacks::raw_sign::<M, ContextPrivateKeyMethodSource>),
+            decrypt: Some(callbacks::raw_decrypt::<M, ContextPrivateKeyMethodSource>),
+            complete: Some(callbacks::raw_complete::<M, ContextPrivateKeyMethodSource>),
+        };
+
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<M>(), method);
 
-            ffi::SSL_CTX_set_private_key_method(
-                self.as_ptr(),
-                &ffi::SSL_PRIVATE_KEY_METHOD {
-                    sign: Some(callbacks::raw_sign::<M>),
-                    decrypt: Some(callbacks::raw_decrypt::<M>),
-                    complete: Some(callbacks::raw_complete::<M>),
-                },
-            );
+            ffi::SSL_CTX_set_private_key_method(self.as_ptr(), table);
         }
     }
 
@@ -2800,6 +2815,7 @@ impl SslContextRef {
                 return None;
             }
 
+            // SAFETY: BoringSSL's non-empty certificate-type array has allocated storage.
             Some(slice::from_raw_parts(
                 types.cast::<CertificateType>(),
                 types_len,
@@ -2840,6 +2856,7 @@ impl ClientHello<'_> {
             if result == 0 {
                 return None;
             }
+            // SAFETY: the extension points into the non-null ClientHello backing buffer.
             Some(slice::from_raw_parts(ptr, len))
         }
     }
@@ -2874,18 +2891,21 @@ impl ClientHello<'_> {
     /// Returns the raw data of the client hello message
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.client_hello, self.0.client_hello_len) }
     }
 
     /// Returns the client random data
     #[must_use]
     pub fn random(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.random, self.0.random_len) }
     }
 
     /// Returns the raw list of ciphers supported by the client in its Client Hello record.
     #[must_use]
     pub fn ciphers(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.cipher_suites, self.0.cipher_suites_len) }
     }
 }
@@ -3111,7 +3131,12 @@ impl SslSessionRef {
         unsafe {
             let mut len = 0;
             let p = ffi::SSL_SESSION_get_id(self.as_ptr(), &mut len);
-            slice::from_raw_parts(p, len as usize)
+            if len == 0 {
+                &[]
+            } else {
+                // SAFETY: BoringSSL allocates storage for every non-empty session ID.
+                slice::from_raw_parts(p, len as usize)
+            }
         }
     }
 
@@ -3391,6 +3416,13 @@ impl fmt::Debug for SslRef {
 }
 
 impl SslRef {
+    pub(crate) fn session_ctx(&self) -> SslContext {
+        self.ex_data(*SESSION_CTX_INDEX)
+            .map(|ctx| &**ctx)
+            .unwrap_or_else(|| self.ssl_context())
+            .to_owned()
+    }
+
     fn get_raw_rbio(&self) -> *mut ffi::BIO {
         unsafe { ffi::SSL_get_rbio(self.as_ptr()) }
     }
@@ -3912,6 +3944,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null protocol buffer of this length.
                 Some(slice::from_raw_parts(data, len as usize))
             }
         }
@@ -4049,7 +4082,18 @@ impl SslRef {
         );
 
         let changed = self.ssl_context().as_ptr() != ctx.as_ptr();
+        let session_ctx = if self.ex_data(*SESSION_CTX_INDEX).is_none() {
+            Some(self.ssl_context().to_owned())
+        } else {
+            None
+        };
+
         unsafe { cvt_p(ffi::SSL_set_SSL_CTX(self.as_ptr(), ctx.as_ptr()))? };
+
+        if let Some(session_ctx) = session_ctx {
+            self.set_ex_data(*SESSION_CTX_INDEX, session_ctx);
+        }
+
         // BoringSSL copied the new context's certificate settings, dropping a per-connection store.
         if changed {
             if let Some(store) = self.ex_data_mut(*SSL_VERIFY_STORE_INDEX) {
@@ -4301,6 +4345,7 @@ impl SslRef {
             if len == 0 {
                 None
             } else {
+                // SAFETY: a non-empty OCSP response is backed by a `CRYPTO_BUFFER`.
                 Some(slice::from_raw_parts(p, len))
             }
         }
@@ -4525,12 +4570,15 @@ impl SslRef {
     /// Opens at most one application data record in place at the start of `buf`, without
     /// transport I/O apart from a fatal alert on an error.
     ///
-    /// `buf` must start at a record boundary of the ciphertext read from the transport. On
-    /// [`Opened::Declined`], drop its first `consumed` bytes and read through
-    /// [`SslStream::ssl_read`], which handles every other state and reports a close_notify or
-    /// an error met here; no error is left queued for it.
+    /// `buf` must start at a record boundary of the ciphertext read from the transport.
+    /// On [`Opened::Declined`] for TLS or DTLS, discard the first `consumed` bytes and continue
+    /// with [`SslStream::ssl_read`]. If it needs more input, its underlying stream must supply
+    /// `buf[consumed..]` before reading new bytes from the transport. `ssl_read` handles the
+    /// remaining connection states and reports any close_notify or error encountered here.
+    /// Errors encountered here are cleared from the error queue before returning.
     ///
     /// Always declines for DTLS and QUIC, and in FIPS builds, which lack the BoringSSL patch.
+    /// Read QUIC application data through the QUIC transport.
     #[corresponds(SSL_open_app_data)]
     pub fn open_app_data(&mut self, buf: &mut [u8]) -> Result<Opened, ErrorStack> {
         #[cfg(not(feature = "fips"))]
@@ -4672,6 +4720,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null config buffer of this length.
                 Some(slice::from_raw_parts(data, len))
             }
         }
@@ -4694,6 +4743,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null name buffer of this length.
                 Some(slice::from_raw_parts(data.cast::<u8>(), len))
             }
         }
@@ -4721,6 +4771,22 @@ impl SslRef {
     #[corresponds(SSL_set_compliance_policy)]
     pub fn set_compliance_policy(&mut self, policy: CompliancePolicy) -> Result<(), ErrorStack> {
         unsafe { cvt_0i(ffi::SSL_set_compliance_policy(self.as_ptr(), policy.0)).map(|_| ()) }
+    }
+
+    /// Returns the credential selected for the current handshake.
+    ///
+    /// Returns `None` if there is no current handshake, credential selection has not completed, or
+    /// the handshake has completed and BoringSSL has released the handshake state.
+    ///
+    /// When using legacy context certificate APIs, this may return an internal BoringSSL credential
+    /// which has no application ex-data installed.
+    #[corresponds(SSL_get0_selected_credential)]
+    #[cfg(feature = "credential")]
+    #[must_use]
+    pub fn selected_credential(&self) -> Option<&SslCredentialRef> {
+        unsafe {
+            SslCredentialRef::from_const_ptr_opt(ffi::SSL_get0_selected_credential(self.as_ptr()))
+        }
     }
 
     /// Adds a credential.
@@ -4793,6 +4859,7 @@ impl SslRef {
                 return None;
             }
 
+            // SAFETY: BoringSSL's non-empty certificate-type array has allocated storage.
             Some(slice::from_raw_parts(
                 types.cast::<CertificateType>(),
                 types_len,
@@ -5028,9 +5095,13 @@ pub enum Opened {
         consumed: usize,
         plaintext: Range<usize>,
     },
-    /// `buf` holds no complete record; the next one needs `needed` bytes.
+    /// `buf` holds no complete record. `needed` is the length it must reach before the next
+    /// attempt: a record header's while the header is incomplete, then the whole record's.
     Partial { needed: usize },
-    /// Drop the first `consumed` bytes of `buf` and read through [`SslStream::ssl_read`].
+    /// For TLS and DTLS, discard the first `consumed` bytes of `buf` and continue with
+    /// [`SslStream::ssl_read`]. If it needs more input, its underlying stream must supply
+    /// `buf[consumed..]` before reading new bytes from the transport. Read QUIC application
+    /// data through the QUIC transport.
     Declined { consumed: usize },
 }
 

@@ -11,8 +11,8 @@ use crate::{bio::StreamWrapper, transport::Transport};
 /// Capacity of the ciphertext read buffer, enough for a record header plus the largest
 /// ciphertext BoringSSL accepts (`SSL3_RT_MAX_ENCRYPTED_LENGTH`).
 ///
-/// BoringSSL may request record headers and bodies in separate BIO reads. Buffering lets these
-/// reads share data from one underlying read. Larger bursts may require multiple refills.
+/// Records are opened in place here, so one must fit whole. Reads through the BIO, which ask for
+/// headers and bodies separately, share one underlying read. Larger bursts take several refills.
 const READ_BUF_CAPACITY: usize = 17 * 1024;
 
 thread_local! {
@@ -45,7 +45,7 @@ pub(crate) struct ReadBuffer {
 pub(crate) enum Open {
     /// A record was opened; its plaintext, if any, waits in the buffer.
     Record,
-    /// No complete record is buffered; the next one needs this many bytes.
+    /// No complete record is buffered; opening one needs the buffer to reach this length.
     Partial(usize),
     /// BoringSSL declined; read through `SSL_read`.
     Declined,
@@ -135,13 +135,12 @@ impl ReadBuffer {
         !self.plain.is_empty()
     }
 
-    /// Copies opened plaintext into `buf`; returns whether some is left.
+    /// Copies opened plaintext into `buf`.
     #[inline]
-    pub(crate) fn take_plain(&mut self, buf: &mut ReadBuf<'_>) -> bool {
+    pub(crate) fn take_plain(&mut self, buf: &mut ReadBuf<'_>) {
         let n = self.plain.len().min(buf.remaining());
         buf.put_slice(&self.bytes[self.plain.start..self.plain.start + n]);
         self.plain.start += n;
-        self.has_plain()
     }
 
     /// Opens the next buffered record in place once its plaintext is delivered.
@@ -218,19 +217,37 @@ impl ReadBuffer {
         self.bytes.reserve_exact(capacity.saturating_sub(len));
 
         let mut buf = ReadBuf::uninit(self.bytes.spare_capacity_mut());
+        let spare = buf.filled().as_ptr();
         let read = match stream.poll_read(cx, &mut buf) {
+            // A stream may assign `buf` another buffer, whose filled length says nothing here.
+            Poll::Ready(Ok(())) if buf.filled().as_ptr() != spare => {
+                Err(io::Error::other("the stream replaced its read buffer"))
+            }
             Poll::Ready(Ok(())) => Ok(buf.filled().len()),
             Poll::Ready(Err(err)) => Err(err),
             Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
         };
         if let Ok(filled) = read {
-            // SAFETY: `ReadBuf` guarantees its first `filled` bytes are initialized.
+            // SAFETY: `buf` still covers the spare capacity, and `ReadBuf` guarantees its first
+            // `filled` bytes are initialized.
             unsafe { self.bytes.set_len(len + filled) };
         }
         if self.bytes.is_empty() {
             self.release();
         }
         read
+    }
+}
+
+struct RestoreReadBuffer<'a> {
+    pending: &'a mut ReadBuffer,
+    slot: &'a mut ReadBuffer,
+}
+
+impl Drop for RestoreReadBuffer<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.slot = mem::take(self.pending);
     }
 }
 
@@ -251,7 +268,10 @@ where
     let mut read_buf = mem::take(&mut s.get_mut().read_buf);
     let (mut declined, mut pending, mut end) = (false, false, None);
     loop {
-        if (read_buf.has_plain() && read_buf.take_plain(buf)) || buf.remaining() == 0 {
+        if read_buf.has_plain() {
+            read_buf.take_plain(buf);
+        }
+        if buf.remaining() == 0 {
             break;
         }
         // Without buffered ciphertext, another record needs a transport poll.
@@ -270,7 +290,15 @@ where
                 break;
             }
         };
-        match read_buf.fill_partial(&mut s.get_mut().transport, needed) {
+        let wrapper = s.get_mut();
+        let restore = RestoreReadBuffer {
+            pending: &mut read_buf,
+            slot: &mut wrapper.read_buf,
+        };
+        let filled = restore.pending.fill_partial(&mut wrapper.transport, needed);
+        // The guard only borrows the buffers. Disarm it after a normal transport return.
+        mem::forget(restore);
+        match filled {
             Ok(0) => {
                 // `SSL_read` reports the end, or the truncated record before it.
                 declined = true;
@@ -345,5 +373,32 @@ mod tests {
         other.transport.set_noop_context();
         assert_eq!(other.read(&mut buf).unwrap(), 60);
         assert_eq!(other.read_buf.bytes.as_ptr(), allocation);
+    }
+
+    /// Fills a buffer of its own and leaves it in place of the caller's.
+    struct Swap;
+
+    impl AsyncRead for Swap {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut own = ReadBuf::new(Box::leak(Box::new([0; 8])));
+            own.put_slice(&[1; 8]);
+            *buf = own;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn replaced_read_buf_is_rejected() {
+        let mut wrapper = StreamWrapper::new(Swap);
+        wrapper.transport.set_noop_context();
+
+        // The foreign buffer's length must not be taken for bytes read into this one.
+        let err = wrapper.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(wrapper.read_buf.is_empty());
     }
 }
