@@ -660,6 +660,37 @@ async fn vectored_write_seals_full_records() {
 }
 
 #[tokio::test]
+async fn vectored_write_uses_the_stack_when_both_records_fit() {
+    for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+        let (mut client, mut server) = tls_pair_with(version, None).await;
+        let Some(limits) = client.ssl().seal_app_data_limits() else {
+            continue; // FIPS uses SSL_write.
+        };
+
+        // A frame header and a full payload span two TLS records.
+        let room = SEAL_STACK_LEN - MAX_RECORD - 2 * limits.record_overhead();
+        let payload = vec![2; MAX_RECORD];
+        for header_len in [9, room, room + 1] {
+            let header = vec![1; header_len];
+            let bufs = [io::IoSlice::new(&header), io::IoSlice::new(&payload)];
+            client.get_mut().budget = MAX_RECORD;
+            let n = client.write_vectored(&bufs).await.unwrap();
+            assert_eq!(n, header_len + payload.len());
+
+            // A short write from the stack allocates only for the unsent tail.
+            let capacity = client.0.get_ref().write_buf.capacity();
+            assert_eq!(capacity < MAX_RECORD, header_len <= room);
+
+            client.get_mut().budget = usize::MAX;
+            client.flush().await.unwrap();
+            let mut received = vec![0; n];
+            server.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, [&header[..], &payload].concat());
+        }
+    }
+}
+
+#[tokio::test]
 async fn small_write_is_one_transport_write() {
     let (mut client, mut server) = tls_pair().await;
     let mut cx = Context::from_waker(Waker::noop());
