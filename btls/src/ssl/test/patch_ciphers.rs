@@ -12,10 +12,10 @@ use foreign_types::ForeignTypeRef;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::{
-    net::TcpListener,
+    io::{BufRead, BufReader},
+    net::Ipv4Addr,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Child, Command, Output, Stdio},
-    thread,
-    time::Instant,
 };
 
 use super::server::Server;
@@ -630,16 +630,20 @@ fn boringssl_patch_3des_ciphers_negotiate_locally() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct OpenSslServer {
     child: Option<Child>,
+    stdout: UnixStream,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl OpenSslServer {
-    fn spawn(addr: std::net::SocketAddr, cipher: &AddedCipher) -> Result<Self, String> {
+    fn spawn(cipher: &AddedCipher) -> std::io::Result<Self> {
+        // A socket pair lets us time out while waiting for s_server's startup message.
+        let (stdout, writer) = UnixStream::pair()?;
+        stdout.set_read_timeout(Some(Duration::from_secs(5)))?;
         let cipher_list = format!("{}:@SECLEVEL=0", cipher.rule_name);
         let child = Command::new("openssl")
             .arg("s_server")
             .arg("-accept")
-            .arg(addr.to_string())
+            .arg("127.0.0.1:0")
             .arg("-cert")
             .arg(fixture_path("cert.pem"))
             .arg("-key")
@@ -650,35 +654,29 @@ impl OpenSslServer {
             .arg(cipher_list)
             .arg("-tls1_2")
             .arg("-www")
-            .arg("-quiet")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(OwnedFd::from(writer))
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("failed to start OpenSSL s_server: {error}"))?;
+            .spawn()?;
 
-        Ok(Self { child: Some(child) })
+        Ok(Self {
+            child: Some(child),
+            stdout,
+        })
     }
 
-    fn connect(&mut self, addr: std::net::SocketAddr) -> Result<TcpStream, Box<dyn Error>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let child = self.child.as_mut().unwrap();
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| format!("failed to query OpenSSL s_server: {error}"))?
-            {
-                return Err(format!("OpenSSL s_server exited early with {status}").into());
+    fn connect(&self) -> Result<TcpStream, Box<dyn Error>> {
+        // Let s_server bind port zero and report its own listener. Reserving a
+        // port in the parent lets another test take it before s_server binds.
+        for line in BufReader::new(&self.stdout).lines() {
+            let line =
+                line.map_err(|error| format!("reading OpenSSL s_server address: {error}"))?;
+            if let Some(port) = line.strip_prefix("ACCEPT 127.0.0.1:") {
+                let addr = (Ipv4Addr::LOCALHOST, port.parse::<u16>()?).into();
+                return Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?);
             }
-
-            if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
-                return Ok(stream);
-            }
-            if Instant::now() >= deadline {
-                return Err("timed out waiting for OpenSSL s_server".into());
-            }
-            thread::sleep(Duration::from_millis(25));
         }
+        Err("OpenSSL s_server exited before reporting its address".into())
     }
 
     fn stop(mut self) -> Output {
@@ -706,33 +704,21 @@ fn boringssl_patch_dhe_ciphers_negotiate_individually() {
         .iter()
         .filter(|cipher| cipher.peer == CipherPeer::OpenSslDhe)
     {
-        // Another test can take the port between releasing it and starting
-        // s_server. Retry only if s_server reports a bind conflict, even when
-        // the handshake reached the other test's listener.
-        const ATTEMPTS: usize = 5;
-        for attempt in 1..=ATTEMPTS {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-
-            let mut server = OpenSslServer::spawn(addr, cipher)
-                .unwrap_or_else(|error| panic!("{}: {error}", cipher.rule_name));
-            let result = server
-                .connect(addr)
-                .and_then(|stream| negotiate_with_connector(stream, cipher));
-            let output = server.stop();
-
-            let Err(error) = result else {
-                break;
-            };
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if attempt < ATTEMPTS && stderr.contains("Address already in use") {
-                continue;
-            }
+        let server = OpenSslServer::spawn(cipher).unwrap_or_else(|error| {
             panic!(
-                "{}: {error}\nOpenSSL stdout:\n{}\nOpenSSL stderr:\n{stderr}",
+                "{}: failed to start OpenSSL s_server: {error}",
+                cipher.rule_name
+            )
+        });
+        let result = server
+            .connect()
+            .and_then(|stream| negotiate_with_connector(stream, cipher));
+        let output = server.stop();
+        if let Err(error) = result {
+            panic!(
+                "{}: {error}\nOpenSSL stderr:\n{}",
                 cipher.rule_name,
-                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
         }
     }
