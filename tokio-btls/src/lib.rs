@@ -104,6 +104,14 @@ impl<S> SslStream<S> {
     }
 
     #[inline]
+    /// Returns a mutable reference to the `Ssl` object associated with this stream.
+    ///
+    /// Records must not be sealed or opened through it: the stream would lose track of them.
+    pub fn ssl_mut(&mut self) -> &mut SslRef {
+        self.0.ssl_mut()
+    }
+
+    #[inline]
     /// Returns a shared reference to the underlying stream.
     ///
     /// Its readiness (for example `readable()`) does not reflect ciphertext that has already been
