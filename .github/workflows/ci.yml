@@ -448,6 +448,7 @@ jobs:
           0012-boringssl-cheap-error-reset.patch \
           0013-ech-grease-payload-policy.patch \
           0014-boringssl-open-app-data.patch \
+          0015-boringssl-pki-c-api.patch \
           boringssl-rand-double-free.patch \
           boringssl-loongarch.patch \
           underscore-wildcards.patch \

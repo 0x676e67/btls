@@ -21,6 +21,8 @@ use crate::x509::{X509Ref, X509};
 use std::net::IpAddr;
 
 use super::callbacks::raw_client_session;
+#[cfg(not(feature = "fips"))]
+use super::pki::{PkiVerifyPeer, PKI_VERIFY_ENABLED_INDEX, PKI_VERIFY_PEER_INDEX};
 use super::{MidHandshakeSslStream, SESSION_CTX_INDEX};
 
 pub(super) static CLIENT_SESSION_INDEX: LazyLock<Index<SslContext, ClientSessionCallback>> =
@@ -404,8 +406,33 @@ impl ConnectConfiguration {
             self.ssl.set_hostname(domain)?;
         }
 
-        if self.verify_hostname {
+        #[cfg(not(feature = "fips"))]
+        let uses_pki = self.ssl.ex_data(*SESSION_CTX_INDEX).is_some_and(|context| {
+            context
+                .ex_data(*PKI_VERIFY_ENABLED_INDEX)
+                .copied()
+                .unwrap_or(false)
+        });
+        #[cfg(feature = "fips")]
+        let uses_pki = false;
+
+        if self.verify_hostname && !uses_pki {
             setup_verify_hostname(&mut self.ssl, domain)?;
+        }
+
+        #[cfg(not(feature = "fips"))]
+        if uses_pki
+            && !matches!(
+                self.ssl.ex_data(*PKI_VERIFY_PEER_INDEX),
+                Some(PkiVerifyPeer::Custom)
+            )
+        {
+            let peer = if self.verify_hostname {
+                PkiVerifyPeer::Host(domain.into())
+            } else {
+                PkiVerifyPeer::SkipHostname
+            };
+            self.ssl.set_ex_data(*PKI_VERIFY_PEER_INDEX, peer);
         }
 
         let reports_sessions = self

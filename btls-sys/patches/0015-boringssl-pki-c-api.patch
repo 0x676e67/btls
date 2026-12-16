@@ -1,0 +1,1067 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 0x676e67 <gngppz@gmail.com>
+Date: Fri, 4 Dec 2026 18:15:00 +0800
+Subject: [PATCH 15/15] boringssl: expose C API for libpki verification
+
+Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Expose BoringSSL's libpki trust store, zero-copy CRYPTO_BUFFER path
+builder, SignatureVerifyCache callbacks, and RFC 6125/9525 SAN DNS/IP
+matching through a C ABI in include/openssl/pki_c.h.
+---
+ gen/sources.cmake       |   3 +
+ include/openssl/pki_c.h | 151 +++++++++++++++
+ pki/pki_c.cc            | 496 ++++++++++++++++++++++++++++++++++++++++++++++++
+ pki/pki_c_unittest.cc   | 345 +++++++++++++++++++++++++++++++++
+ 4 files changed, 995 insertions(+)
+
+diff --git a/gen/sources.cmake b/gen/sources.cmake
+index 779c96eff..0026e4143 100644
+--- a/gen/sources.cmake
++++ b/gen/sources.cmake
+@@ -1367,6 +1367,7 @@ set(
+   pki/parser.cc
+   pki/path_builder.cc
+   pki/pem.cc
++  pki/pki_c.cc
+   pki/revocation_util.cc
+   pki/signature_algorithm.cc
+   pki/simple_path_builder_delegate.cc
+@@ -1389,6 +1390,7 @@ set(
+   include/openssl/pki/signature_verify_cache.h
+   include/openssl/pki/verify.h
+   include/openssl/pki/verify_error.h
++  include/openssl/pki_c.h
+ )
+ 
+ set(
+@@ -1462,6 +1464,7 @@ set(
+   pki/path_builder_unittest.cc
+   pki/path_builder_verify_certificate_chain_unittest.cc
+   pki/pem_unittest.cc
++  pki/pki_c_unittest.cc
+   pki/signature_algorithm_unittest.cc
+   pki/simple_path_builder_delegate_unittest.cc
+   pki/string_util_unittest.cc
+diff --git a/include/openssl/pki_c.h b/include/openssl/pki_c.h
+new file mode 100644
+index 000000000..30297de21
+--- /dev/null
++++ b/include/openssl/pki_c.h
+@@ -0,0 +1,151 @@
++// Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef OPENSSL_HEADER_PKI_C_H
++#define OPENSSL_HEADER_PKI_C_H
++
++#include <openssl/base.h>  // IWYU pragma: export
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++
++// C wrapper around BoringSSL's libpki (`pki/`) X.509 path builder and verifier.
++//
++// This header is a btls extension that exposes `bssl::TrustStoreInMemory`,
++// `bssl::CertPathBuilder`, `bssl::SignatureVerifyCache`, and RFC 6125 /
++// RFC 9525 SubjectAltName DNS and IP matching over a C ABI.
++
++typedef struct bssl_pki_trust_store_st BSSL_PKI_TRUST_STORE;
++
++// bssl_pki_sig_cache_value_t mirrors `bssl::SignatureVerifyCache::Value`.
++enum bssl_pki_sig_cache_value_t BORINGSSL_ENUM_INT {
++  bssl_pki_sig_cache_unknown = 0,
++  bssl_pki_sig_cache_valid = 1,
++  bssl_pki_sig_cache_invalid = 2,
++};
++
++typedef enum bssl_pki_sig_cache_value_t (*bssl_pki_sig_cache_check_fn)(
++    void *ctx, const uint8_t *key, size_t key_len);
++
++typedef void (*bssl_pki_sig_cache_store_fn)(
++    void *ctx, const uint8_t *key, size_t key_len,
++    enum bssl_pki_sig_cache_value_t value);
++
++// BSSL_PKI_SIG_CACHE_CALLBACKS adapts caller-owned signature cache callbacks
++// to `bssl::SignatureVerifyCache`.
++typedef struct bssl_pki_sig_cache_callbacks_st {
++  bssl_pki_sig_cache_check_fn check;
++  bssl_pki_sig_cache_store_fn store;
++  void *ctx;
++} BSSL_PKI_SIG_CACHE_CALLBACKS;
++
++// bssl_pki_verify_status_t reports the outcome of server certificate
++// verification.
++enum bssl_pki_verify_status_t BORINGSSL_ENUM_INT {
++  bssl_pki_verify_ok = 0,
++  bssl_pki_verify_invalid_args = 1,
++  bssl_pki_verify_certificate_invalid = 2,
++  bssl_pki_verify_invalid_signature = 3,
++  bssl_pki_verify_unsupported_key = 4,
++  bssl_pki_verify_unsupported_signature_algorithm = 5,
++  bssl_pki_verify_revoked = 6,
++  bssl_pki_verify_expired = 7,
++  bssl_pki_verify_not_yet_valid = 8,
++  bssl_pki_verify_no_matching_eku = 9,
++  bssl_pki_verify_path_not_found = 10,
++  bssl_pki_verify_hostname_mismatch = 11,
++  bssl_pki_verify_failure = 12,
++};
++
++// BSSL_PKI_VERIFY_OPTIONS configures server certificate verification.
++typedef struct bssl_pki_verify_options_st {
++  // trust_store must be non-NULL and remain immutable during verification.
++  const BSSL_PKI_TRUST_STORE *trust_store;
++  // sig_cache, if non-NULL, provides callbacks implementing
++  // `bssl::SignatureVerifyCache`.
++  const BSSL_PKI_SIG_CACHE_CALLBACKS *sig_cache;
++  // verify_dns, if non-NULL, checks the leaf's SubjectAltName dNSName entries
++  // against this ASCII DNS name (case-insensitive exact match or single-label
++  // leftmost wildcard). Mutually exclusive with `verify_ip`.
++  const char *verify_dns;
++  size_t verify_dns_len;
++  // verify_ip, if non-NULL, checks the leaf's SubjectAltName iPAddress entries
++  // against this raw 4-byte IPv4 or 16-byte IPv6 address in network byte order.
++  // Mutually exclusive with `verify_dns`.
++  const uint8_t *verify_ip;
++  size_t verify_ip_len;
++  // time_posix is the verification timestamp in seconds since the POSIX epoch
++  // when `has_time` is non-zero.
++  int64_t time_posix;
++  // has_time selects `time_posix` instead of the current wall-clock time.
++  int has_time;
++  // max_iteration_count limits path building iterations. Zero selects the
++  // default limit (20).
++  uint32_t max_iteration_count;
++  // max_path_building_depth limits path building depth. Zero disables the
++  // depth limit.
++  uint32_t max_path_building_depth;
++  // min_rsa_modulus_bits sets the minimum accepted RSA modulus length in bits.
++  // Zero selects the default (1024).
++  size_t min_rsa_modulus_bits;
++} BSSL_PKI_VERIFY_OPTIONS;
++
++// BSSL_PKI_TRUST_STORE_new allocates an empty trust store, or returns NULL on
++// allocation failure.
++OPENSSL_EXPORT BSSL_PKI_TRUST_STORE *BSSL_PKI_TRUST_STORE_new(void);
++
++// BSSL_PKI_TRUST_STORE_free frees `store`. Passing NULL is a no-op.
++OPENSSL_EXPORT void BSSL_PKI_TRUST_STORE_free(BSSL_PKI_TRUST_STORE *store);
++
++// BSSL_PKI_TRUST_STORE_add_trust_anchor_der parses a DER-encoded X.509
++// certificate and adds it to `store` as a trust anchor. It returns one on
++// success and zero on error.
++OPENSSL_EXPORT int BSSL_PKI_TRUST_STORE_add_trust_anchor_der(
++    BSSL_PKI_TRUST_STORE *store, const uint8_t *der, size_t der_len);
++
++// BSSL_PKI_verify_server_cert_buffers verifies a TLS server certificate chain
++// backed by `CRYPTO_BUFFER`s without copying certificate DER bytes. `certs[0]`
++// is the leaf certificate and `certs[1..num_certs]` are untrusted
++// intermediates.
++OPENSSL_EXPORT enum bssl_pki_verify_status_t
++BSSL_PKI_verify_server_cert_buffers(const CRYPTO_BUFFER *const *certs,
++                                    size_t num_certs,
++                                    const BSSL_PKI_VERIFY_OPTIONS *opts);
++
++// BSSL_PKI_verify_server_cert_der verifies a TLS server certificate chain from
++// raw DER slices. `certs[0]` is the leaf certificate and `certs[1..num_certs]`
++// are untrusted intermediates.
++OPENSSL_EXPORT enum bssl_pki_verify_status_t BSSL_PKI_verify_server_cert_der(
++    const uint8_t *const *certs, const size_t *cert_lens, size_t num_certs,
++    const BSSL_PKI_VERIFY_OPTIONS *opts);
++
++
++#if defined(__cplusplus)
++}  // extern C
++
++extern "C++" {
++
++BSSL_NAMESPACE_BEGIN
++
++BORINGSSL_MAKE_DELETER(BSSL_PKI_TRUST_STORE, BSSL_PKI_TRUST_STORE_free)
++
++BSSL_NAMESPACE_END
++
++}  // extern C++
++
++#endif
++
++#endif  // OPENSSL_HEADER_PKI_C_H
+diff --git a/pki/pki_c.cc b/pki/pki_c.cc
+new file mode 100644
+index 000000000..93561e0e8
+--- /dev/null
++++ b/pki/pki_c.cc
+@@ -0,0 +1,496 @@
++// Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include <openssl/pki_c.h>
++
++#include <time.h>
++
++#include <memory>
++#include <new>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include <openssl/base.h>
++#include <openssl/pki/signature_verify_cache.h>
++#include <openssl/pki/verify_error.h>
++#include <openssl/pool.h>
++#include <openssl/span.h>
++
++#include "cert_errors.h"
++#include "cert_issuer_source_static.h"
++#include "certificate_policies.h"
++#include "encode_values.h"
++#include "general_names.h"
++#include "input.h"
++#include "ip_util.h"
++#include "parse_certificate.h"
++#include "parse_values.h"
++#include "parsed_certificate.h"
++#include "path_builder.h"
++#include "simple_path_builder_delegate.h"
++#include "string_util.h"
++#include "trust_store.h"
++#include "trust_store_in_memory.h"
++#include "verify_certificate_chain.h"
++
++BSSL_NAMESPACE_BEGIN
++
++namespace {
++
++constexpr uint32_t kDefaultMaxIterationCount = 20;
++constexpr size_t kDefaultMinRsaModulusBits = 1024;
++
++struct PkiTrustStore {
++  TrustStoreInMemory trust_store;
++};
++
++PkiTrustStore *FromOpaqueStore(BSSL_PKI_TRUST_STORE *store) {
++  return reinterpret_cast<PkiTrustStore *>(store);
++}
++
++const PkiTrustStore *FromOpaqueStore(const BSSL_PKI_TRUST_STORE *store) {
++  return reinterpret_cast<const PkiTrustStore *>(store);
++}
++
++std::shared_ptr<const ParsedCertificate> ParseCertBuffer(
++    UniquePtr<CRYPTO_BUFFER> buffer) {
++  if (!buffer) {
++    return nullptr;
++  }
++  ParseCertificateOptions options{};
++  options.allow_invalid_serial_numbers = true;
++  CertErrors errors;
++  return ParsedCertificate::Create(std::move(buffer), options, &errors);
++}
++
++std::shared_ptr<const ParsedCertificate> ParseCertDer(const uint8_t *der,
++                                                      size_t der_len) {
++  if (der == nullptr || der_len == 0) {
++    return nullptr;
++  }
++  UniquePtr<CRYPTO_BUFFER> buffer(CRYPTO_BUFFER_new(der, der_len, nullptr));
++  return ParseCertBuffer(std::move(buffer));
++}
++
++class CallbackSignatureVerifyCache final : public SignatureVerifyCache {
++ public:
++  explicit CallbackSignatureVerifyCache(
++      const BSSL_PKI_SIG_CACHE_CALLBACKS &callbacks)
++      : callbacks_(callbacks) {}
++
++  void Store(const std::string &key, Value value) override {
++    enum bssl_pki_sig_cache_value_t c_val = bssl_pki_sig_cache_unknown;
++    switch (value) {
++      case Value::kValid:
++        c_val = bssl_pki_sig_cache_valid;
++        break;
++      case Value::kInvalid:
++        c_val = bssl_pki_sig_cache_invalid;
++        break;
++      case Value::kUnknown:
++        c_val = bssl_pki_sig_cache_unknown;
++        break;
++    }
++    callbacks_.store(callbacks_.ctx,
++                     reinterpret_cast<const uint8_t *>(key.data()), key.size(),
++                     c_val);
++  }
++
++  Value Check(const std::string &key) override {
++    switch (callbacks_.check(callbacks_.ctx,
++                             reinterpret_cast<const uint8_t *>(key.data()),
++                             key.size())) {
++      case bssl_pki_sig_cache_valid:
++        return Value::kValid;
++      case bssl_pki_sig_cache_invalid:
++        return Value::kInvalid;
++      case bssl_pki_sig_cache_unknown:
++      default:
++        return Value::kUnknown;
++    }
++  }
++
++ private:
++  BSSL_PKI_SIG_CACHE_CALLBACKS callbacks_;
++};
++
++class PkiPathBuilderDelegate final : public SimplePathBuilderDelegate {
++ public:
++  PkiPathBuilderDelegate(size_t min_rsa_modulus_bits,
++                         SignatureVerifyCache *cache)
++      : SimplePathBuilderDelegate(
++            min_rsa_modulus_bits,
++            SimplePathBuilderDelegate::DigestPolicy::kStrong),
++        cache_(cache) {}
++
++  SignatureVerifyCache *GetVerifyCache() override { return cache_; }
++
++ private:
++  SignatureVerifyCache *cache_;
++};
++
++bool IsValidDnsLabelChar(char c, bool allow_underscore) {
++  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++         (c >= '0' && c <= '9') || c == '-' || (allow_underscore && c == '_');
++}
++
++bool IsValidDnsLabel(std::string_view label, bool allow_underscore) {
++  if (label.empty() || label.size() > 63 || label.front() == '-' ||
++      label.back() == '-') {
++    return false;
++  }
++  for (char c : label) {
++    if (!IsValidDnsLabelChar(c, allow_underscore)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool IsValidDnsName(std::string_view name, bool allow_underscore,
++                    size_t *out_dots) {
++  if (name.empty() || name.size() > 253) {
++    return false;
++  }
++  size_t dots = 0;
++  size_t start = 0;
++  while (true) {
++    size_t dot = name.find('.', start);
++    if (dot == std::string_view::npos) {
++      if (!IsValidDnsLabel(name.substr(start), allow_underscore)) {
++        return false;
++      }
++      break;
++    }
++    if (!IsValidDnsLabel(name.substr(start, dot - start), allow_underscore)) {
++      return false;
++    }
++    dots++;
++    start = dot + 1;
++  }
++  if (out_dots != nullptr) {
++    *out_dots = dots;
++  }
++  return true;
++}
++
++// Matches a SubjectAltName dNSName `pattern` against `hostname` per RFC 6125 /
++// RFC 9525: ASCII case-insensitive exact match or full leftmost-label wildcard
++// `*.example.com` with at least two remaining labels.
++bool MatchDnsName(std::string_view pattern, std::string_view hostname) {
++  if (!hostname.empty() && hostname.back() == '.') {
++    hostname.remove_suffix(1);
++  }
++  if (!pattern.empty() && pattern.back() == '.') {
++    pattern.remove_suffix(1);
++  }
++
++  if (!IsValidDnsName(hostname, /*allow_underscore=*/true, nullptr)) {
++    return false;
++  }
++
++  if (pattern.size() > 2 && pattern[0] == '*' && pattern[1] == '.') {
++    std::string_view suffix = pattern.substr(2);
++    size_t suffix_dots = 0;
++    if (!IsValidDnsName(suffix, /*allow_underscore=*/false, &suffix_dots) ||
++        suffix_dots < 1) {
++      return false;
++    }
++
++    size_t first_dot = hostname.find('.');
++    if (first_dot == std::string_view::npos) {
++      return false;
++    }
++
++    // Do not match wildcard patterns against labels containing underscores or
++    // against bare IPv4-like strings composed solely of digits and dots.
++    std::string_view leftmost = hostname.substr(0, first_dot);
++    if (!IsValidDnsLabel(leftmost, /*allow_underscore=*/false)) {
++      return false;
++    }
++    bool all_digits_and_dots = true;
++    for (char c : hostname) {
++      if ((c < '0' || c > '9') && c != '.') {
++        all_digits_and_dots = false;
++        break;
++      }
++    }
++    if (all_digits_and_dots) {
++      return false;
++    }
++
++    std::string_view host_suffix = hostname.substr(first_dot + 1);
++    return string_util::IsEqualNoCase(suffix, host_suffix);
++  }
++
++  if (!IsValidDnsName(pattern, /*allow_underscore=*/true, nullptr)) {
++    return false;
++  }
++  return string_util::IsEqualNoCase(pattern, hostname);
++}
++
++bool VerifyLeafDnsName(const ParsedCertificate &leaf,
++                       std::string_view hostname) {
++  const GeneralNames *san = leaf.subject_alt_names();
++  if (san == nullptr) {
++    return false;
++  }
++  for (std::string_view candidate : san->dns_names) {
++    if (MatchDnsName(candidate, hostname)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool VerifyLeafIpAddress(const ParsedCertificate &leaf,
++                         Span<const uint8_t> ip) {
++  if (ip.size() != kIPv4AddressSize && ip.size() != kIPv6AddressSize) {
++    return false;
++  }
++  const GeneralNames *san = leaf.subject_alt_names();
++  if (san == nullptr) {
++    return false;
++  }
++  der::Input target(ip);
++  for (const der::Input &candidate : san->ip_addresses) {
++    if (candidate == target) {
++      return true;
++    }
++  }
++  return false;
++}
++
++enum bssl_pki_verify_status_t MapVerifyErrorCode(VerifyError::StatusCode code) {
++  switch (code) {
++    case VerifyError::StatusCode::PATH_VERIFIED:
++      return bssl_pki_verify_ok;
++    case VerifyError::StatusCode::CERTIFICATE_INVALID_SIGNATURE:
++      return bssl_pki_verify_invalid_signature;
++    case VerifyError::StatusCode::CERTIFICATE_UNSUPPORTED_KEY:
++      return bssl_pki_verify_unsupported_key;
++    case VerifyError::StatusCode::CERTIFICATE_UNSUPPORTED_SIGNATURE_ALGORITHM:
++      return bssl_pki_verify_unsupported_signature_algorithm;
++    case VerifyError::StatusCode::CERTIFICATE_REVOKED:
++      return bssl_pki_verify_revoked;
++    case VerifyError::StatusCode::CERTIFICATE_EXPIRED:
++      return bssl_pki_verify_expired;
++    case VerifyError::StatusCode::CERTIFICATE_NOT_YET_VALID:
++      return bssl_pki_verify_not_yet_valid;
++    case VerifyError::StatusCode::CERTIFICATE_NO_MATCHING_EKU:
++      return bssl_pki_verify_no_matching_eku;
++    case VerifyError::StatusCode::CERTIFICATE_INVALID:
++      return bssl_pki_verify_certificate_invalid;
++    case VerifyError::StatusCode::PATH_NOT_FOUND:
++      return bssl_pki_verify_path_not_found;
++    case VerifyError::StatusCode::CERTIFICATE_NO_REVOCATION_MECHANISM:
++    case VerifyError::StatusCode::CERTIFICATE_UNABLE_TO_CHECK_REVOCATION:
++    case VerifyError::StatusCode::PATH_ITERATION_COUNT_EXCEEDED:
++    case VerifyError::StatusCode::PATH_DEADLINE_EXCEEDED:
++    case VerifyError::StatusCode::PATH_DEPTH_LIMIT_REACHED:
++    case VerifyError::StatusCode::PATH_MULTIPLE_ERRORS:
++    case VerifyError::StatusCode::VERIFICATION_FAILURE:
++      return bssl_pki_verify_failure;
++  }
++  return bssl_pki_verify_failure;
++}
++
++bool ValidateOptions(const BSSL_PKI_VERIFY_OPTIONS *opts) {
++  if (opts == nullptr || opts->trust_store == nullptr) {
++    return false;
++  }
++  if (opts->sig_cache != nullptr && (opts->sig_cache->check == nullptr ||
++                                     opts->sig_cache->store == nullptr)) {
++    return false;
++  }
++  if (opts->verify_dns != nullptr && opts->verify_ip != nullptr) {
++    return false;
++  }
++  if (opts->verify_dns != nullptr && opts->verify_dns_len == 0) {
++    return false;
++  }
++  if (opts->verify_ip != nullptr && opts->verify_ip_len != kIPv4AddressSize &&
++      opts->verify_ip_len != kIPv6AddressSize) {
++    return false;
++  }
++  return true;
++}
++
++enum bssl_pki_verify_status_t VerifyServerCertParsed(
++    std::shared_ptr<const ParsedCertificate> leaf_cert,
++    CertIssuerSourceStatic *intermediates,
++    const BSSL_PKI_VERIFY_OPTIONS *opts) {
++  if (!leaf_cert) {
++    return bssl_pki_verify_certificate_invalid;
++  }
++
++  const int64_t now =
++      opts->has_time ? opts->time_posix : static_cast<int64_t>(time(nullptr));
++  der::GeneralizedTime verification_time;
++  if (!der::EncodePosixTimeAsGeneralizedTime(now, &verification_time)) {
++    return bssl_pki_verify_failure;
++  }
++
++  std::optional<CallbackSignatureVerifyCache> sig_cache;
++  SignatureVerifyCache *cache_ptr = nullptr;
++  if (opts->sig_cache != nullptr) {
++    sig_cache.emplace(*opts->sig_cache);
++    cache_ptr = &sig_cache.value();
++  }
++
++  const size_t min_rsa_bits = opts->min_rsa_modulus_bits != 0
++                                  ? opts->min_rsa_modulus_bits
++                                  : kDefaultMinRsaModulusBits;
++  PkiPathBuilderDelegate delegate(min_rsa_bits, cache_ptr);
++
++  // `TrustStoreInMemory` only performs read-only lookups during verification.
++  TrustStore *trust_store = const_cast<TrustStoreInMemory *>(
++      &FromOpaqueStore(opts->trust_store)->trust_store);
++
++  CertPathBuilder path_builder(
++      leaf_cert, trust_store, &delegate, verification_time,
++      KeyPurpose::SERVER_AUTH, InitialExplicitPolicy::kFalse,
++      /*user_initial_policy_set=*/{der::Input(kAnyPolicyOid)},
++      InitialPolicyMappingInhibit::kFalse, InitialAnyPolicyInhibit::kFalse);
++  path_builder.AddCertIssuerSource(intermediates);
++
++  const uint32_t max_iterations = opts->max_iteration_count != 0
++                                      ? opts->max_iteration_count
++                                      : kDefaultMaxIterationCount;
++  path_builder.SetIterationLimit(max_iterations);
++  if (opts->max_path_building_depth > 0) {
++    path_builder.SetDepthLimit(opts->max_path_building_depth);
++  }
++
++  CertPathBuilder::Result result = path_builder.Run();
++  if (!result.HasValidPath()) {
++    return MapVerifyErrorCode(result.GetBestPathVerifyError().Code());
++  }
++
++  if (opts->verify_dns != nullptr) {
++    std::string_view hostname(opts->verify_dns, opts->verify_dns_len);
++    if (!VerifyLeafDnsName(*leaf_cert, hostname)) {
++      return bssl_pki_verify_hostname_mismatch;
++    }
++  } else if (opts->verify_ip != nullptr) {
++    if (!VerifyLeafIpAddress(
++            *leaf_cert,
++            Span<const uint8_t>(opts->verify_ip, opts->verify_ip_len))) {
++      return bssl_pki_verify_hostname_mismatch;
++    }
++  }
++
++  return bssl_pki_verify_ok;
++}
++
++}  // namespace
++
++BSSL_NAMESPACE_END
++
++using bssl::CertIssuerSourceStatic;
++using bssl::FromOpaqueStore;
++using bssl::ParseCertBuffer;
++using bssl::ParseCertDer;
++using bssl::ParsedCertificate;
++using bssl::PkiTrustStore;
++using bssl::UniquePtr;
++using bssl::ValidateOptions;
++using bssl::VerifyServerCertParsed;
++
++BSSL_PKI_TRUST_STORE *BSSL_PKI_TRUST_STORE_new(void) {
++  return reinterpret_cast<BSSL_PKI_TRUST_STORE *>(
++      new (std::nothrow) PkiTrustStore());
++}
++
++void BSSL_PKI_TRUST_STORE_free(BSSL_PKI_TRUST_STORE *store) {
++  delete FromOpaqueStore(store);
++}
++
++int BSSL_PKI_TRUST_STORE_add_trust_anchor_der(BSSL_PKI_TRUST_STORE *store,
++                                              const uint8_t *der,
++                                              size_t der_len) {
++  if (store == nullptr) {
++    return 0;
++  }
++  std::shared_ptr<const ParsedCertificate> cert = ParseCertDer(der, der_len);
++  if (!cert) {
++    return 0;
++  }
++  FromOpaqueStore(store)->trust_store.AddTrustAnchor(std::move(cert));
++  return 1;
++}
++
++enum bssl_pki_verify_status_t BSSL_PKI_verify_server_cert_buffers(
++    const CRYPTO_BUFFER *const *certs, size_t num_certs,
++    const BSSL_PKI_VERIFY_OPTIONS *opts) {
++  if (certs == nullptr || num_certs == 0 || !ValidateOptions(opts)) {
++    return bssl_pki_verify_invalid_args;
++  }
++  if (certs[0] == nullptr) {
++    return bssl_pki_verify_invalid_args;
++  }
++
++  std::shared_ptr<const ParsedCertificate> leaf =
++      ParseCertBuffer(UniquePtr<CRYPTO_BUFFER>(CRYPTO_BUFFER_dup_ref(certs[0])));
++  if (!leaf) {
++    return bssl_pki_verify_certificate_invalid;
++  }
++
++  CertIssuerSourceStatic intermediates;
++  for (size_t i = 1; i < num_certs; i++) {
++    if (certs[i] == nullptr) {
++      return bssl_pki_verify_invalid_args;
++    }
++    std::shared_ptr<const ParsedCertificate> parsed = ParseCertBuffer(
++        UniquePtr<CRYPTO_BUFFER>(CRYPTO_BUFFER_dup_ref(certs[i])));
++    if (parsed) {
++      intermediates.AddCert(std::move(parsed));
++    }
++  }
++
++  return VerifyServerCertParsed(std::move(leaf), &intermediates, opts);
++}
++
++enum bssl_pki_verify_status_t BSSL_PKI_verify_server_cert_der(
++    const uint8_t *const *certs, const size_t *cert_lens, size_t num_certs,
++    const BSSL_PKI_VERIFY_OPTIONS *opts) {
++  if (certs == nullptr || cert_lens == nullptr || num_certs == 0 ||
++      !ValidateOptions(opts)) {
++    return bssl_pki_verify_invalid_args;
++  }
++  if (certs[0] == nullptr || cert_lens[0] == 0) {
++    return bssl_pki_verify_invalid_args;
++  }
++
++  std::shared_ptr<const ParsedCertificate> leaf =
++      ParseCertDer(certs[0], cert_lens[0]);
++  if (!leaf) {
++    return bssl_pki_verify_certificate_invalid;
++  }
++
++  CertIssuerSourceStatic intermediates;
++  for (size_t i = 1; i < num_certs; i++) {
++    if (certs[i] == nullptr) {
++      return bssl_pki_verify_invalid_args;
++    }
++    std::shared_ptr<const ParsedCertificate> parsed =
++        ParseCertDer(certs[i], cert_lens[i]);
++    if (parsed) {
++      intermediates.AddCert(std::move(parsed));
++    }
++  }
++
++  return VerifyServerCertParsed(std::move(leaf), &intermediates, opts);
++}
+diff --git a/pki/pki_c_unittest.cc b/pki/pki_c_unittest.cc
+new file mode 100644
+index 000000000..24c7a67e8
+--- /dev/null
++++ b/pki/pki_c_unittest.cc
+@@ -0,0 +1,345 @@
++// Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include <openssl/pki_c.h>
++
++#include <string.h>
++
++#include <string>
++#include <string_view>
++#include <unordered_set>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <openssl/bytestring.h>
++#include <openssl/ec.h>
++#include <openssl/evp.h>
++#include <openssl/mem.h>
++#include <openssl/nid.h>
++#include <openssl/pool.h>
++#include <openssl/span.h>
++#include <openssl/x509.h>
++#include <openssl/x509v3.h>
++
++#include "test_helpers.h"
++
++BSSL_NAMESPACE_BEGIN
++
++namespace {
++
++std::string GetTestdata(std::string_view filename) {
++  return ReadTestFileToString("testdata/verify_unittest/" +
++                              std::string(filename));
++}
++
++UniquePtr<BSSL_PKI_TRUST_STORE> LoadMozillaRoots() {
++  std::string roots_der = GetTestdata("mozilla_roots.der");
++  UniquePtr<BSSL_PKI_TRUST_STORE> store(BSSL_PKI_TRUST_STORE_new());
++  if (!store) {
++    return nullptr;
++  }
++  CBS cbs = StringAsBytes(roots_der);
++  while (CBS_len(&cbs) != 0) {
++    CBS cert;
++    if (!CBS_get_asn1_element(&cbs, &cert, CBS_ASN1_SEQUENCE) ||
++        !BSSL_PKI_TRUST_STORE_add_trust_anchor_der(store.get(), CBS_data(&cert),
++                                                   CBS_len(&cert))) {
++      return nullptr;
++    }
++  }
++  return store;
++}
++
++struct TestSigCache {
++  std::unordered_set<std::string> valid_keys;
++  size_t check_calls = 0;
++  size_t hits = 0;
++  size_t store_valid_calls = 0;
++  size_t store_invalid_calls = 0;
++
++  static enum bssl_pki_sig_cache_value_t Check(void *ctx, const uint8_t *key,
++                                               size_t key_len) {
++    auto *self = static_cast<TestSigCache *>(ctx);
++    self->check_calls++;
++    std::string k(reinterpret_cast<const char *>(key), key_len);
++    if (self->valid_keys.count(k) != 0) {
++      self->hits++;
++      return bssl_pki_sig_cache_valid;
++    }
++    return bssl_pki_sig_cache_unknown;
++  }
++
++  static void Store(void *ctx, const uint8_t *key, size_t key_len,
++                    enum bssl_pki_sig_cache_value_t value) {
++    auto *self = static_cast<TestSigCache *>(ctx);
++    if (value == bssl_pki_sig_cache_valid) {
++      self->store_valid_calls++;
++      self->valid_keys.emplace(reinterpret_cast<const char *>(key), key_len);
++    } else if (value == bssl_pki_sig_cache_invalid) {
++      self->store_invalid_calls++;
++    }
++  }
++
++  BSSL_PKI_SIG_CACHE_CALLBACKS Callbacks() {
++    BSSL_PKI_SIG_CACHE_CALLBACKS cbs = {};
++    cbs.check = &TestSigCache::Check;
++    cbs.store = &TestSigCache::Store;
++    cbs.ctx = this;
++    return cbs;
++  }
++};
++
++std::string MakeSelfSignedDer(const char *san_config) {
++  UniquePtr<EC_KEY> ec_key(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
++  if (!ec_key || !EC_KEY_generate_key(ec_key.get())) {
++    return {};
++  }
++  UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
++  if (!pkey || !EVP_PKEY_set1_EC_KEY(pkey.get(), ec_key.get())) {
++    return {};
++  }
++
++  UniquePtr<X509> x509(X509_new());
++  if (!x509 || !X509_set_version(x509.get(), X509_VERSION_3) ||
++      !ASN1_INTEGER_set_uint64(X509_get_serialNumber(x509.get()), 1)) {
++    return {};
++  }
++
++  X509_NAME *name = X509_get_subject_name(x509.get());
++  if (!X509_NAME_add_entry_by_txt(
++          name, "CN", MBSTRING_ASC,
++          reinterpret_cast<const unsigned char *>("pki-c-test"), -1, -1, 0) ||
++      !X509_set_issuer_name(x509.get(), name) ||
++      !X509_set_pubkey(x509.get(), pkey.get())) {
++    return {};
++  }
++
++  if (!ASN1_TIME_set(X509_getm_notBefore(x509.get()), 1700000000) ||
++      !ASN1_TIME_set(X509_getm_notAfter(x509.get()), 1800000000)) {
++    return {};
++  }
++
++  X509V3_CTX ctx;
++  X509V3_set_ctx_nodb(&ctx);
++  X509V3_set_ctx(&ctx, x509.get(), x509.get(), nullptr, nullptr, 0);
++  UniquePtr<X509_EXTENSION> ext(
++      X509V3_EXT_nconf_nid(nullptr, &ctx, NID_subject_alt_name, san_config));
++  if (!ext || !X509_add_ext(x509.get(), ext.get(), -1)) {
++    return {};
++  }
++
++  if (X509_sign(x509.get(), pkey.get(), EVP_sha256()) == 0) {
++    return {};
++  }
++
++  uint8_t *der = nullptr;
++  int der_len = i2d_X509(x509.get(), &der);
++  if (der_len <= 0) {
++    return {};
++  }
++  std::string out(reinterpret_cast<const char *>(der),
++                  static_cast<size_t>(der_len));
++  OPENSSL_free(der);
++  return out;
++}
++
++TEST(PkiCApiTest, GoogleChainAndSignatureCache) {
++  UniquePtr<BSSL_PKI_TRUST_STORE> roots = LoadMozillaRoots();
++  ASSERT_TRUE(roots);
++
++  const std::string leaf = GetTestdata("google-leaf.der");
++  const std::string inter1 = GetTestdata("google-intermediate1.der");
++  const std::string inter2 = GetTestdata("google-intermediate2.der");
++
++  UniquePtr<CRYPTO_BUFFER> leaf_buf(CRYPTO_BUFFER_new(
++      reinterpret_cast<const uint8_t *>(leaf.data()), leaf.size(), nullptr));
++  UniquePtr<CRYPTO_BUFFER> inter1_buf(
++      CRYPTO_BUFFER_new(reinterpret_cast<const uint8_t *>(inter1.data()),
++                        inter1.size(), nullptr));
++  UniquePtr<CRYPTO_BUFFER> inter2_buf(
++      CRYPTO_BUFFER_new(reinterpret_cast<const uint8_t *>(inter2.data()),
++                        inter2.size(), nullptr));
++  ASSERT_TRUE(leaf_buf && inter1_buf && inter2_buf);
++
++  const CRYPTO_BUFFER *chain_bufs[] = {leaf_buf.get(), inter1_buf.get(),
++                                       inter2_buf.get()};
++  TestSigCache cache;
++  BSSL_PKI_SIG_CACHE_CALLBACKS cache_cbs = cache.Callbacks();
++
++  const char *good_host = "www.google.com";
++  BSSL_PKI_VERIFY_OPTIONS opts = {};
++  opts.trust_store = roots.get();
++  opts.sig_cache = &cache_cbs;
++  opts.verify_dns = good_host;
++  opts.verify_dns_len = strlen(good_host);
++  opts.time_posix = 1499727444;
++  opts.has_time = 1;
++
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_buffers(chain_bufs, 3, &opts),
++            bssl_pki_verify_ok);
++  EXPECT_GT(cache.store_valid_calls, 0u);
++  EXPECT_EQ(cache.hits, 0u);
++  const size_t stored_after_first = cache.store_valid_calls;
++
++  // Second verification should hit the signature cache without storing again.
++  const char *upper_dot_host = "WWW.GOOGLE.COM.";
++  opts.verify_dns = upper_dot_host;
++  opts.verify_dns_len = strlen(upper_dot_host);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_buffers(chain_bufs, 3, &opts),
++            bssl_pki_verify_ok);
++  EXPECT_EQ(cache.store_valid_calls, stored_after_first);
++  EXPECT_EQ(cache.hits, stored_after_first);
++
++  // Wrong hostname must fail even when all signatures hit the cache.
++  const char *wrong_host = "evil.google.com";
++  opts.verify_dns = wrong_host;
++  opts.verify_dns_len = strlen(wrong_host);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_buffers(chain_bufs, 3, &opts),
++            bssl_pki_verify_hostname_mismatch);
++
++  // Expired and not-yet-valid times must fail even with populated sig cache.
++  opts.verify_dns = good_host;
++  opts.verify_dns_len = strlen(good_host);
++  opts.time_posix = 1700000000;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_buffers(chain_bufs, 3, &opts),
++            bssl_pki_verify_expired);
++
++  opts.time_posix = 1400000000;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_buffers(chain_bufs, 3, &opts),
++            bssl_pki_verify_not_yet_valid);
++
++  // Missing intermediates must report path not found.
++  opts.time_posix = 1499727444;
++  const uint8_t *leaf_only[] = {
++      reinterpret_cast<const uint8_t *>(leaf.data())};
++  const size_t leaf_only_lens[] = {leaf.size()};
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(leaf_only, leaf_only_lens, 1, &opts),
++            bssl_pki_verify_path_not_found);
++}
++
++TEST(PkiCApiTest, SelfSignedWildcardAndIpMatching) {
++  std::string cert_der = MakeSelfSignedDer(
++      "DNS:*.example.com,DNS:*.com,DNS:f*.bad.example,DNS:exact_host.test,"
++      "IP:127.0.0.1,IP:::1");
++  ASSERT_FALSE(cert_der.empty());
++
++  const uint8_t *certs[] = {
++      reinterpret_cast<const uint8_t *>(cert_der.data())};
++  const size_t lens[] = {cert_der.size()};
++
++  // An empty trust store must reject the self-signed certificate.
++  UniquePtr<BSSL_PKI_TRUST_STORE> empty_store(BSSL_PKI_TRUST_STORE_new());
++  ASSERT_TRUE(empty_store);
++
++  BSSL_PKI_VERIFY_OPTIONS opts = {};
++  opts.trust_store = empty_store.get();
++  opts.time_posix = 1750000000;
++  opts.has_time = 1;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_path_not_found);
++
++  // Adding the certificate to the trust store enables verification and SAN checks.
++  UniquePtr<BSSL_PKI_TRUST_STORE> store(BSSL_PKI_TRUST_STORE_new());
++  ASSERT_TRUE(store);
++  ASSERT_EQ(BSSL_PKI_TRUST_STORE_add_trust_anchor_der(
++                store.get(), certs[0], lens[0]),
++            1);
++  opts.trust_store = store.get();
++
++  auto check_dns = [&](const char *host) {
++    opts.verify_dns = host;
++    opts.verify_dns_len = strlen(host);
++    opts.verify_ip = nullptr;
++    opts.verify_ip_len = 0;
++    return BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts);
++  };
++
++  EXPECT_EQ(check_dns("api.example.com"), bssl_pki_verify_ok);
++  EXPECT_EQ(check_dns("API.Example.COM."), bssl_pki_verify_ok);
++  EXPECT_EQ(check_dns("exact_host.test"), bssl_pki_verify_ok);
++  EXPECT_EQ(check_dns("example.com"), bssl_pki_verify_hostname_mismatch);
++  EXPECT_EQ(check_dns("a.b.example.com"), bssl_pki_verify_hostname_mismatch);
++  EXPECT_EQ(check_dns("a_b.example.com"), bssl_pki_verify_hostname_mismatch);
++  EXPECT_EQ(check_dns("foo.com"), bssl_pki_verify_hostname_mismatch);
++  EXPECT_EQ(check_dns("foo.bad.example"), bssl_pki_verify_hostname_mismatch);
++
++  opts.verify_dns = nullptr;
++  opts.verify_dns_len = 0;
++
++  const uint8_t ipv4_ok[4] = {127, 0, 0, 1};
++  const uint8_t ipv4_bad[4] = {127, 0, 0, 2};
++  opts.verify_ip = ipv4_ok;
++  opts.verify_ip_len = sizeof(ipv4_ok);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_ok);
++  opts.verify_ip = ipv4_bad;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_hostname_mismatch);
++
++  const uint8_t ipv6_ok[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++  const uint8_t ipv6_bad[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
++  opts.verify_ip = ipv6_ok;
++  opts.verify_ip_len = sizeof(ipv6_ok);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_ok);
++  opts.verify_ip = ipv6_bad;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_hostname_mismatch);
++}
++
++TEST(PkiCApiTest, InvalidArguments) {
++  UniquePtr<BSSL_PKI_TRUST_STORE> store(BSSL_PKI_TRUST_STORE_new());
++  ASSERT_TRUE(store);
++  const uint8_t dummy = 0;
++  const uint8_t *certs[] = {&dummy};
++  const size_t lens[] = {1};
++
++  BSSL_PKI_VERIFY_OPTIONS opts = {};
++  opts.trust_store = store.get();
++
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(nullptr, lens, 1, &opts),
++            bssl_pki_verify_invalid_args);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 0, &opts),
++            bssl_pki_verify_invalid_args);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, nullptr),
++            bssl_pki_verify_invalid_args);
++
++  // Both DNS and IP set is invalid.
++  const uint8_t ipv4[4] = {127, 0, 0, 1};
++  opts.verify_dns = "example.com";
++  opts.verify_dns_len = 11;
++  opts.verify_ip = ipv4;
++  opts.verify_ip_len = sizeof(ipv4);
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_invalid_args);
++
++  // Bad IP length is invalid.
++  opts.verify_dns = nullptr;
++  opts.verify_dns_len = 0;
++  opts.verify_ip_len = 3;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_invalid_args);
++
++  // Null callback pointer inside sig_cache is invalid.
++  opts.verify_ip = nullptr;
++  opts.verify_ip_len = 0;
++  BSSL_PKI_SIG_CACHE_CALLBACKS bad_cbs = {};
++  opts.sig_cache = &bad_cbs;
++  EXPECT_EQ(BSSL_PKI_verify_server_cert_der(certs, lens, 1, &opts),
++            bssl_pki_verify_invalid_args);
++}
++
++}  // namespace
++
++BSSL_NAMESPACE_END
