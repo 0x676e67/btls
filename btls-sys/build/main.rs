@@ -16,6 +16,7 @@ use crate::prefix::{
 
 mod cache;
 mod config;
+mod link_search;
 mod prefix;
 
 fn should_use_cmake_cross_compilation(config: &Config) -> bool {
@@ -842,11 +843,7 @@ fn emit_link_directives(config: &Config) {
         };
 
     for subdir in subdirs {
-        let dir = bssl_dir.join(subdir);
-        let dir = msvc_lib_subdir
-            .map(|s| dir.join(s))
-            .filter(|d| d.exists())
-            .unwrap_or(dir);
+        let dir = link_search::resolve_link_search_dir(bssl_dir, subdir, msvc_lib_subdir);
         if dir.is_dir() {
             println!("cargo:rustc-link-search=native={}", dir.display());
         }

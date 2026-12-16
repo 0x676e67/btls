@@ -94,3 +94,7 @@ pub mod internal {
     // generates it; kept as a re-export so the old path still works.
     pub use super::CRYPTO_tls1_prf;
 }
+
+#[cfg(test)]
+#[path = "../build/link_search.rs"]
+mod link_search;
