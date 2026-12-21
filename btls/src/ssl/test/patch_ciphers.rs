@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use foreign_types::ForeignTypeRef;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::{
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader},
     net::Ipv4Addr,
-    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    thread,
 };
 
 use super::server::Server;
@@ -627,20 +628,17 @@ fn boringssl_patch_3des_ciphers_negotiate_locally() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct OpenSslServer {
     child: Option<Child>,
-    stdout: UnixStream,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl OpenSslServer {
-    fn spawn(cipher: &AddedCipher) -> std::io::Result<Self> {
-        // A socket pair lets us time out while waiting for s_server's startup message.
-        let (stdout, writer) = UnixStream::pair()?;
-        stdout.set_read_timeout(Some(Duration::from_secs(5)))?;
+    fn spawn(cipher: &AddedCipher) -> io::Result<Self> {
+        let openssl = std::env::var_os("BTLS_TEST_OPENSSL").unwrap_or_else(|| "openssl".into());
         let cipher_list = format!("{}:@SECLEVEL=0", cipher.rule_name);
-        let child = Command::new("openssl")
+        let child = Command::new(openssl)
             .arg("s_server")
             .arg("-accept")
             .arg("127.0.0.1:0")
@@ -655,28 +653,45 @@ impl OpenSslServer {
             .arg("-tls1_2")
             .arg("-www")
             .stdin(Stdio::null())
-            .stdout(OwnedFd::from(writer))
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
 
-        Ok(Self {
-            child: Some(child),
-            stdout,
-        })
+        Ok(Self { child: Some(child) })
     }
 
-    fn connect(&self) -> Result<TcpStream, Box<dyn Error>> {
+    fn read_port(stdout: impl BufRead) -> Result<u16, String> {
         // Let s_server bind port zero and report its own listener. Reserving a
         // port in the parent lets another test take it before s_server binds.
-        for line in BufReader::new(&self.stdout).lines() {
+        for line in stdout.lines() {
             let line =
                 line.map_err(|error| format!("reading OpenSSL s_server address: {error}"))?;
             if let Some(port) = line.strip_prefix("ACCEPT 127.0.0.1:") {
-                let addr = (Ipv4Addr::LOCALHOST, port.parse::<u16>()?).into();
-                return Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?);
+                return port
+                    .parse()
+                    .map_err(|error| format!("invalid OpenSSL port: {error}"));
             }
         }
         Err("OpenSSL s_server exited before reporting its address".into())
+    }
+
+    fn connect<'scope>(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+    ) -> Result<TcpStream, Box<dyn Error>> {
+        let stdout = self.child.as_mut().unwrap().stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        scope.spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let _ = sender.send(Self::read_port(&mut reader));
+            // Keep draining the pipe until s_server exits.
+            let _ = io::copy(&mut reader, &mut io::sink());
+        });
+        let port = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("waiting for OpenSSL s_server address: {error}"))??;
+        let addr = (Ipv4Addr::LOCALHOST, port).into();
+        Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?)
     }
 
     fn stop(mut self) -> Output {
@@ -686,7 +701,7 @@ impl OpenSslServer {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Drop for OpenSslServer {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -696,7 +711,7 @@ impl Drop for OpenSslServer {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn boringssl_patch_dhe_ciphers_negotiate_individually() {
     ffi::init();
@@ -704,22 +719,25 @@ fn boringssl_patch_dhe_ciphers_negotiate_individually() {
         .iter()
         .filter(|cipher| cipher.peer == CipherPeer::OpenSslDhe)
     {
-        let server = OpenSslServer::spawn(cipher).unwrap_or_else(|error| {
-            panic!(
-                "{}: failed to start OpenSSL s_server: {error}",
-                cipher.rule_name
-            )
+        // Stop the child before the scope joins the reader, even on a startup timeout.
+        thread::scope(|scope| {
+            let mut server = OpenSslServer::spawn(cipher).unwrap_or_else(|error| {
+                panic!(
+                    "{}: failed to start OpenSSL s_server: {error}",
+                    cipher.rule_name
+                )
+            });
+            let result = server
+                .connect(scope)
+                .and_then(|stream| negotiate_with_connector(stream, cipher));
+            let output = server.stop();
+            if let Err(error) = result {
+                panic!(
+                    "{}: {error}\nOpenSSL stderr:\n{}",
+                    cipher.rule_name,
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
         });
-        let result = server
-            .connect()
-            .and_then(|stream| negotiate_with_connector(stream, cipher));
-        let output = server.stop();
-        if let Err(error) = result {
-            panic!(
-                "{}: {error}\nOpenSSL stderr:\n{}",
-                cipher.rule_name,
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
     }
 }
