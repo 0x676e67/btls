@@ -362,6 +362,15 @@ jobs:
         with:
           path: .cache/build-dir
           key: ${{ steps.test-cache-restore.outputs.cache-primary-key }}
+      - name: Select OpenSSL for DHE tests on Windows
+        if: runner.os == 'Windows' && !matrix.check_only
+        shell: pwsh
+        run: |
+          "BTLS_TEST_OPENSSL=$env:ProgramFiles\OpenSSL\bin\openssl.exe" >> $env:GITHUB_ENV
+      - name: Select OpenSSL for DHE tests on macOS
+        if: runner.os == 'macOS' && !matrix.check_only
+        shell: bash
+        run: echo "BTLS_TEST_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
       - name: Run tests (skip=${{ matrix.check_only }})
         if: "!matrix.check_only"
         run: cargo test --target ${{ matrix.target }} ${{ matrix.extra_test_args }}
@@ -534,7 +543,7 @@ jobs:
           go-version-file: btls-sys/deps/boringssl/go.mod
           cache-dependency-path: btls-sys/deps/boringssl/go.sum
       - name: Run `rpk` and `underscore-wildcards` tests
-        run: cargo test --features rpk,underscore-wildcards -- --skip badssl_ciphers_negotiate
+        run: cargo test --features rpk,underscore-wildcards
       # Symbols reached only through a non-default feature are invisible to the
       # per-target `prefix-symbols` jobs, which link `btls-sys` alone. Features are
       # listed explicitly rather than via `--all-features`, which would pull in
