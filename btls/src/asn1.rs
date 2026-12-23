@@ -483,6 +483,7 @@ impl Asn1StringRef {
             if ptr.is_null() {
                 return &[];
             }
+            // SAFETY: the null case is handled above and `self` owns `len` bytes.
             slice::from_raw_parts(ptr, self.len())
         }
     }
@@ -666,6 +667,7 @@ impl Asn1BitStringRef {
             if ptr.is_null() {
                 return &[];
             }
+            // SAFETY: the null case is handled above and `self` owns `len` bytes.
             slice::from_raw_parts(ptr, self.len())
         }
     }

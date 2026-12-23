@@ -1,21 +1,29 @@
 #![cfg(not(feature = "fips"))]
 
+use std::error::Error;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::time::Duration;
 
 use foreign_types::ForeignTypeRef;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::{
-    net::{TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    io::{self, BufRead, BufReader},
+    net::Ipv4Addr,
     process::{Child, Command, Output, Stdio},
+    sync::mpsc,
     thread,
-    time::{Duration, Instant},
 };
 
-use crate::ssl::{SslCipher, SslContext as PublicSslContext, SslMethod};
+use super::server::Server;
+use crate::ssl::{
+    SslCipher, SslConnector, SslContext as PublicSslContext, SslFiletype, SslMethod, SslVerifyMode,
+    SslVersion,
+};
 use crate::{ffi, nid::Nid};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -284,32 +292,6 @@ impl SslHandle {
         }
         Ok(output)
     }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn read_to_end(&self) -> Result<Vec<u8>, String> {
-        let mut output = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let read = unsafe {
-                ffi::SSL_read(
-                    self.as_ptr(),
-                    buffer.as_mut_ptr().cast::<c_void>(),
-                    buffer.len() as i32,
-                )
-            };
-            if read > 0 {
-                output.extend_from_slice(&buffer[..usize::try_from(read).unwrap()]);
-                continue;
-            }
-
-            let error = unsafe { ffi::SSL_get_error(self.as_ptr(), read) };
-            if error == ffi::SSL_ERROR_ZERO_RETURN || (error == ffi::SSL_ERROR_SYSCALL && read == 0)
-            {
-                return Ok(output);
-            }
-            return Err(ssl_failure(self.as_ptr(), read));
-        }
-    }
 }
 
 impl Drop for SslHandle {
@@ -526,6 +508,9 @@ fn boringssl_patch_dhe_ciphers_report_complete_metadata() {
         .iter()
         .filter(|cipher| cipher.peer == CipherPeer::OpenSslDhe)
     {
+        for name in [added.rule_name, added.standard_name] {
+            assert_eq!(cipher_ids_for_rule(name), [added.id], "{name}");
+        }
         let cipher = SslCipher::from_value(added.id)
             .unwrap_or_else(|| panic!("{} is missing", added.rule_name));
         let kx_nid = unsafe { ffi::SSL_CIPHER_get_kx_nid(cipher.as_ptr()) };
@@ -560,19 +545,103 @@ fn boringssl_patch_dhe_ciphers_report_complete_metadata() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HTTP_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+
+fn negotiate_with_connector(stream: TcpStream, cipher: &AddedCipher) -> Result<(), Box<dyn Error>> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    // The RSA fixture is signed by the test CA. The ECDSA fixture is self-signed.
+    let (host, ca) = match cipher.peer {
+        CipherPeer::BoringSslEcdsa => ("localhost", Identity::Ecdsa.certificate()),
+        CipherPeer::BoringSslRsa | CipherPeer::OpenSslDhe => ("foobar.com", "root-ca.pem"),
+    };
+    let mut connector = SslConnector::bare_builder(SslMethod::tls())?;
+    connector.set_ca_file(fixture_path(ca))?;
+    connector.set_verify(SslVerifyMode::PEER);
+    connector.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    connector.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+    connector.set_cipher_list(cipher.standard_name)?;
+
+    let mut stream = connector.build().connect(host, stream)?;
+    let negotiated = stream
+        .ssl()
+        .current_cipher()
+        .ok_or("no negotiated cipher")?;
+    if negotiated.protocol_id() != cipher.id
+        || negotiated.standard_name() != Some(cipher.standard_name)
+    {
+        return Err(format!(
+            "expected {} ({:#06x}), negotiated {:?} ({:#06x})",
+            cipher.standard_name,
+            cipher.id,
+            negotiated.standard_name(),
+            negotiated.protocol_id()
+        )
+        .into());
+    }
+
+    // Server writes a byte after the handshake, before calling its I/O callback.
+    if cipher.peer != CipherPeer::OpenSslDhe {
+        stream.read_exact(&mut [0])?;
+    }
+    stream.write_all(HTTP_REQUEST)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    if !response.starts_with(b"HTTP/1.") {
+        return Err("expected an HTTP response".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn boringssl_patch_3des_ciphers_negotiate_locally() {
+    for id in [0xc008, 0xc012] {
+        let cipher = BORINGSSL_PATCH_ADDED_CIPHERS
+            .iter()
+            .find(|cipher| cipher.id == id)
+            .unwrap_or_else(|| panic!("missing 3DES cipher {id:#06x}"));
+        let mut server = Server::builder();
+        let ctx = server.ctx();
+        if cipher.peer == CipherPeer::BoringSslEcdsa {
+            ctx.set_certificate_chain_file(fixture_path(Identity::Ecdsa.certificate()))
+                .unwrap();
+            ctx.set_private_key_file(
+                fixture_path(Identity::Ecdsa.private_key()),
+                SslFiletype::PEM,
+            )
+            .unwrap();
+        }
+        ctx.set_strict_cipher_list(cipher.rule_name).unwrap();
+        server.io_cb(|mut stream| {
+            let mut request = [0; HTTP_REQUEST.len()];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, HTTP_REQUEST);
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            stream.shutdown().unwrap();
+        });
+        let server = server.build();
+        negotiate_with_connector(server.connect_tcp(), cipher)
+            .unwrap_or_else(|error| panic!("{}: {error}", cipher.rule_name));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct OpenSslServer {
     child: Option<Child>,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl OpenSslServer {
-    fn spawn(addr: std::net::SocketAddr, cipher: &AddedCipher) -> Result<Self, String> {
+    fn spawn(cipher: &AddedCipher) -> io::Result<Self> {
+        let openssl = std::env::var_os("BTLS_TEST_OPENSSL").unwrap_or_else(|| "openssl".into());
         let cipher_list = format!("{}:@SECLEVEL=0", cipher.rule_name);
-        let child = Command::new("openssl")
+        let child = Command::new(openssl)
             .arg("s_server")
             .arg("-accept")
-            .arg(addr.to_string())
+            .arg("127.0.0.1:0")
             .arg("-cert")
             .arg(fixture_path("cert.pem"))
             .arg("-key")
@@ -583,35 +652,46 @@ impl OpenSslServer {
             .arg(cipher_list)
             .arg("-tls1_2")
             .arg("-www")
-            .arg("-quiet")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("failed to start OpenSSL s_server: {error}"))?;
+            .spawn()?;
 
         Ok(Self { child: Some(child) })
     }
 
-    fn wait_until_listening(&mut self, addr: std::net::SocketAddr) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let child = self.child.as_mut().unwrap();
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| format!("failed to query OpenSSL s_server: {error}"))?
-            {
-                return Err(format!("OpenSSL s_server exited early with {status}"));
+    fn read_port(stdout: impl BufRead) -> Result<u16, String> {
+        // Let s_server bind port zero and report its own listener. Reserving a
+        // port in the parent lets another test take it before s_server binds.
+        for line in stdout.lines() {
+            let line =
+                line.map_err(|error| format!("reading OpenSSL s_server address: {error}"))?;
+            if let Some(port) = line.strip_prefix("ACCEPT 127.0.0.1:") {
+                return port
+                    .parse()
+                    .map_err(|error| format!("invalid OpenSSL port: {error}"));
             }
-
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("timed out waiting for OpenSSL s_server".to_owned());
-            }
-            thread::sleep(Duration::from_millis(25));
         }
+        Err("OpenSSL s_server exited before reporting its address".into())
+    }
+
+    fn connect<'scope>(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+    ) -> Result<TcpStream, Box<dyn Error>> {
+        let stdout = self.child.as_mut().unwrap().stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        scope.spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let _ = sender.send(Self::read_port(&mut reader));
+            // Keep draining the pipe until s_server exits.
+            let _ = io::copy(&mut reader, &mut io::sink());
+        });
+        let port = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("waiting for OpenSSL s_server address: {error}"))??;
+        let addr = (Ipv4Addr::LOCALHOST, port).into();
+        Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?)
     }
 
     fn stop(mut self) -> Output {
@@ -621,7 +701,7 @@ impl OpenSslServer {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Drop for OpenSslServer {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -631,41 +711,7 @@ impl Drop for OpenSslServer {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn negotiate_with_openssl(addr: std::net::SocketAddr, cipher: &AddedCipher) -> Result<(), String> {
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|error| format!("failed to connect to OpenSSL s_server: {error}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|error| format!("failed to set the read timeout: {error}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|error| format!("failed to set the write timeout: {error}"))?;
-
-    let context = SslContext::client(cipher);
-    let ssl = SslHandle::new(&context);
-    unsafe {
-        ffi::SSL_set_connect_state(ssl.as_ptr());
-        if ffi::SSL_set_fd(ssl.as_ptr(), stream.as_raw_fd()) != 1 {
-            return Err("SSL_set_fd failed".to_owned());
-        }
-    }
-
-    let result = unsafe { ffi::SSL_connect(ssl.as_ptr()) };
-    if result != 1 {
-        return Err(ssl_failure(ssl.as_ptr(), result));
-    }
-    assert_negotiated_cipher(cipher, &ssl)?;
-
-    ssl.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let response = ssl.read_to_end()?;
-    if !response.starts_with(b"HTTP/1.") {
-        return Err("OpenSSL s_server did not return an HTTP response".to_owned());
-    }
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn boringssl_patch_dhe_ciphers_negotiate_individually() {
     ffi::init();
@@ -673,37 +719,25 @@ fn boringssl_patch_dhe_ciphers_negotiate_individually() {
         .iter()
         .filter(|cipher| cipher.peer == CipherPeer::OpenSslDhe)
     {
-        // s_server takes a port number, so the test reserves a free port and
-        // releases it first. A parallel test can take the port in between:
-        // s_server then exits with "Address already in use", and the probe or
-        // handshake may even reach the other test's listener. Retry on a new
-        // port whenever s_server failed to bind; other errors fail the test.
-        const ATTEMPTS: usize = 5;
-        for attempt in 1..=ATTEMPTS {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-
-            let mut server = OpenSslServer::spawn(addr, cipher)
-                .unwrap_or_else(|error| panic!("{}: {error}", cipher.rule_name));
-            let result = match server.wait_until_listening(addr) {
-                Ok(()) => negotiate_with_openssl(addr, cipher),
-                Err(error) => Err(error),
-            };
+        // Stop the child before the scope joins the reader, even on a startup timeout.
+        thread::scope(|scope| {
+            let mut server = OpenSslServer::spawn(cipher).unwrap_or_else(|error| {
+                panic!(
+                    "{}: failed to start OpenSSL s_server: {error}",
+                    cipher.rule_name
+                )
+            });
+            let result = server
+                .connect(scope)
+                .and_then(|stream| negotiate_with_connector(stream, cipher));
             let output = server.stop();
-
-            let Err(error) = result else {
-                break;
-            };
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if attempt < ATTEMPTS && stderr.contains("Address already in use") {
-                continue;
+            if let Err(error) = result {
+                panic!(
+                    "{}: {error}\nOpenSSL stderr:\n{}",
+                    cipher.rule_name,
+                    String::from_utf8_lossy(&output.stderr),
+                );
             }
-            panic!(
-                "{}: {error}\nOpenSSL stdout:\n{}\nOpenSSL stderr:\n{stderr}",
-                cipher.rule_name,
-                String::from_utf8_lossy(&output.stdout),
-            );
-        }
+        });
     }
 }
