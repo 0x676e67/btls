@@ -687,9 +687,11 @@ impl OpenSslServer {
             // Keep draining the pipe until s_server exits.
             let _ = io::copy(&mut reader, &mut io::sink());
         });
-        let port = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|error| format!("waiting for OpenSSL s_server address: {error}"))??;
+        // Starting OpenSSL on a busy CI runner can take longer than a loopback connect.
+        let startup_timeout = Duration::from_secs(15);
+        let port = receiver.recv_timeout(startup_timeout).map_err(|error| {
+            format!("waiting for OpenSSL s_server address (limit {startup_timeout:?}): {error}")
+        })??;
         let addr = (Ipv4Addr::LOCALHOST, port).into();
         Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(5))?)
     }
