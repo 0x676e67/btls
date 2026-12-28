@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 0x676e67 <gngppz@gmail.com>
 Date: Fri, 4 Dec 2026 17:00:00 +0800
-Subject: [PATCH 15/15] boringssl: skip global OBJ lock when no dynamic OIDs exist
+Subject: [PATCH 15/15] boringssl: skip the OBJ read lock before dynamic registration
 
 Copyright (c) 2025-2026 0x676e67 <gngppz@gmail.com>
 
@@ -17,27 +17,30 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-OBJ_obj2nid, OBJ_sn2nid, OBJ_ln2nid, and OBJ_nid2obj unconditionally acquire
-global_added_lock for reading before consulting the built-in tables, even when
-OBJ_create has never been called and all dynamic tables are null. Because
-obj_add_object is the sole writer and OBJ_cleanup is a no-op, track dynamic
-insertions with a monotonic Atomic<bool> so lookups skip global_added_lock on
-the common path while preserving exact override precedence once OBJ_create runs.
+Lookups that reach the dynamic object tables take global_added_lock
+even when the tables are empty. OBJ_obj2nid already returns a nonzero
+NID stored in the object, and OBJ_nid2obj handles built-in NIDs first.
+
+Use an atomic flag to skip the read lock until dynamic entries may be
+visible. The sole writer, obj_add_object, sets the flag under the write
+lock after attempting the insertions. OBJ_cleanup is a no-op, so the
+flag stays set. Readers then take the lock and search the tables in
+the same order as before.
 ---
- crypto/obj/obj.cc      | 12 +++++---
+ crypto/obj/obj.cc      | 14 ++++++---
  crypto/obj/obj_test.cc | 83 ++++++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 91 insertions(+), 4 deletions(-)
+ 2 files changed, 93 insertions(+), 4 deletions(-)
 
 diff --git a/crypto/obj/obj.cc b/crypto/obj/obj.cc
-index 98b4745c7..91f702079 100644
+index 98b4745c7..079525b5b 100644
 --- a/crypto/obj/obj.cc
 +++ b/crypto/obj/obj.cc
 @@ -47,6 +47,9 @@ static LHASH_OF(ASN1_OBJECT) *global_added_by_data = nullptr;
  static LHASH_OF(ASN1_OBJECT) *global_added_by_nid = nullptr;
  static LHASH_OF(ASN1_OBJECT) *global_added_by_short_name = nullptr;
  static LHASH_OF(ASN1_OBJECT) *global_added_by_long_name = nullptr;
-+// Set once `obj_add_object` inserts into the dynamic tables above. Because
-+// `OBJ_cleanup` is a no-op, lookups can skip `global_added_lock` while false.
++// Readers that see false skip the dynamic tables entirely. Once the flag
++// is set, readers must hold `global_added_lock` to access those tables.
 +static Atomic<bool> global_has_added = false;
  
  static StaticMutex global_next_nid_lock;
@@ -78,10 +81,12 @@ index 98b4745c7..91f702079 100644
      MutexReadLock lock(&global_added_lock);
      if (global_added_by_nid != nullptr) {
        ASN1_OBJECT templ;
-@@ -479,6 +482,7 @@ static int obj_add_object(ASN1_OBJECT *obj) {
+@@ -479,6 +482,9 @@ static int obj_add_object(ASN1_OBJECT *obj) {
    if (obj->ln != nullptr) {
      ok &= lh_ASN1_OBJECT_insert(global_added_by_long_name, &old_object, obj);
    }
++  // One insertion may succeed even if another fails. Set the flag before
++  // releasing `global_added_lock`, even when `ok` is false.
 +  global_has_added.store(true);
    return ok;
  }
