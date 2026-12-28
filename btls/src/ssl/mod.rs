@@ -922,6 +922,12 @@ impl KeyShare {
     pub const MLKEM1024: KeyShare = KeyShare(ffi::SSL_GROUP_MLKEM1024 as _);
 
     #[cfg(not(feature = "fips"))]
+    pub const P256_MLKEM768: KeyShare = KeyShare(ffi::SSL_GROUP_SECP256R1_MLKEM768 as _);
+
+    #[cfg(not(feature = "fips"))]
+    pub const P384_MLKEM1024: KeyShare = KeyShare(ffi::SSL_GROUP_SECP384R1_MLKEM1024 as _);
+
+    #[cfg(not(feature = "fips"))]
     pub const FFDHE2048: KeyShare = KeyShare(ffi::SSL_GROUP_FFDHE2048 as _);
 
     #[cfg(not(feature = "fips"))]

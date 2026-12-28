@@ -12,8 +12,9 @@ use foreign_types::ForeignTypeRef;
 use super::server::Server;
 use crate::ffi;
 use crate::ssl::{
-    with_ivecs, ErrorCode, ExtensionType, Opened, Sealed, SslContextBuilder, SslOptions, SslRef,
-    SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion, Tls13Cipher,
+    with_ivecs, ErrorCode, ExtensionType, KeyShare, Opened, Sealed, SslContextBuilder, SslOptions,
+    SslRef, SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion,
+    Tls13Cipher,
 };
 
 type RecordHeaders = Arc<Mutex<Vec<[u8; 5]>>>;
@@ -228,6 +229,36 @@ fn boringssl_patch_ffdhe_named_groups_negotiate_tls13() {
         assert_eq!(stream.ssl().version2(), Some(SslVersion::TLS1_3));
         assert_eq!(stream.ssl().curve(), Some(expected_id));
         assert_eq!(stream.ssl().curve_name(), Some(expected_name));
+    }
+}
+
+#[test]
+fn boringssl_patch_nist_mlkem_groups_negotiate_tls13() {
+    for (name, id, share) in [
+        ("SecP256r1MLKEM768", 0x11eb, KeyShare::P256_MLKEM768),
+        ("SecP384r1MLKEM1024", 0x11ed, KeyShare::P384_MLKEM1024),
+    ] {
+        for retry in [false, true] {
+            let mut server = Server::builder();
+            server.ctx().set_curves_list(name).unwrap();
+            let server = server.build();
+
+            let mut client = server.client();
+            client
+                .ctx()
+                .set_curves_list(&format!("X25519:{name}"))
+                .unwrap();
+            let client = client.build();
+            let mut connection = client.builder();
+            connection
+                .ssl()
+                .set_client_key_shares(&[if retry { KeyShare::X25519 } else { share }])
+                .unwrap();
+            let stream = connection.connect();
+            assert_eq!(stream.ssl().curve(), Some(id));
+            assert_eq!(stream.ssl().curve_name(), Some(name));
+            assert_eq!(stream.ssl().used_hello_retry_request(), retry);
+        }
     }
 }
 
