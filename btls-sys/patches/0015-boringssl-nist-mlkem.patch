@@ -51,18 +51,18 @@ index cf0fcbf..15d0a21 100644
 +SecP256r1MLKEM768		985
 +SecP384r1MLKEM1024		986
 diff --git a/crypto/obj/objects.txt b/crypto/obj/objects.txt
-index d4c62bb..1046639 100644
+index d4c62bb..6c719fb 100644
 --- a/crypto/obj/objects.txt
 +++ b/crypto/obj/objects.txt
-@@ -1349,6 +1349,8 @@ secg-scheme 14 3 : dhSinglePass-cofactorDH-sha512kdf-scheme
- # NIDs for finite-field Diffie-Hellman groups in TLS (no corresponding OIDs).
-  : ffdhe2048
-  : ffdhe3072
+@@ -1345,6 +1345,8 @@ secg-scheme 14 3 : dhSinglePass-cofactorDH-sha512kdf-scheme
+  : X25519Kyber768Draft00
+  : P256Kyber768Draft00
+  : X25519MLKEM768
 + : SecP256r1MLKEM768
 + : SecP384r1MLKEM1024
  
- # NIDs for PQ/T hybrid KEMs (no corresponding OIDs).
- # See draft-irtf-cfrg-concrete-hybrid-kems.
+ # NIDs for finite-field Diffie-Hellman groups in TLS (no corresponding OIDs).
+  : ffdhe2048
 diff --git a/include/openssl/nid.h b/include/openssl/nid.h
 index 8f45c6a..16cc638 100644
 --- a/include/openssl/nid.h
@@ -121,10 +121,10 @@ index db4d555..d829054 100644
  // DefaultSupportedGroupIds returns the list of IDs for the default groups that
  // are supported when the caller hasn't explicitly configured supported groups.
 diff --git a/ssl/ssl_key_share.cc b/ssl/ssl_key_share.cc
-index 6dc9f8f..fb1b158 100644
+index 6dc9f8f..7f87f02 100644
 --- a/ssl/ssl_key_share.cc
 +++ b/ssl/ssl_key_share.cc
-@@ -758,6 +758,135 @@ class MLKEM1024KeyShare : public SSLKeyShare {
+@@ -758,6 +758,139 @@ class MLKEM1024KeyShare : public SSLKeyShare {
    MLKEM1024_private_key private_key_;
  };
  
@@ -178,6 +178,10 @@ index 6dc9f8f..fb1b158 100644
 +  }
 +};
 +
++// RFC 10024, Sections 4.1-4.3 (Client Share, Server Share, Shared Secret):
++//   SecP256r1MLKEM768, SecP384r1MLKEM1024: ECDHE || ML-KEM
++//   X25519MLKEM768:                        ML-KEM || X25519
++// https://www.rfc-editor.org/rfc/rfc10024.html#section-4
 +template <typename Params>
 +class NistMLKEMKeyShare : public SSLKeyShare {
 + public:
@@ -260,7 +264,7 @@ index 6dc9f8f..fb1b158 100644
  constexpr NamedGroup kNamedGroups[] = {
      {NID_X9_62_prime256v1, SSL_GROUP_SECP256R1, "P-256", "prime256v1"},
      {NID_secp384r1, SSL_GROUP_SECP384R1, "P-384", "secp384r1"},
-@@ -771,6 +900,10 @@ constexpr NamedGroup kNamedGroups[] = {
+@@ -771,6 +904,10 @@ constexpr NamedGroup kNamedGroups[] = {
       "P256Kyber768Draft00", "P256Kyber768D00"},
      {NID_ffdhe2048, SSL_GROUP_FFDHE2048, "dhe2048", "ffdhe2048"},
      {NID_ffdhe3072, SSL_GROUP_FFDHE3072, "dhe3072", "ffdhe3072"},
@@ -271,7 +275,7 @@ index 6dc9f8f..fb1b158 100644
  };
  
  static_assert(std::size(kNamedGroups) == kNumNamedGroups,
-@@ -807,6 +940,10 @@ UniquePtr<SSLKeyShare> SSLKeyShare::Create(uint16_t group_id) {
+@@ -807,6 +944,10 @@ UniquePtr<SSLKeyShare> SSLKeyShare::Create(uint16_t group_id) {
        return MakeUnique<X25519Kyber768KeyShare>();
      case SSL_GROUP_MLKEM1024:
        return MakeUnique<MLKEM1024KeyShare>();
@@ -283,10 +287,10 @@ index 6dc9f8f..fb1b158 100644
        return MakeUnique<P256Kyber768Draft00KeyShare>();
      case SSL_GROUP_FFDHE2048: {
 diff --git a/ssl/ssl_test.cc b/ssl/ssl_test.cc
-index dc6a0f5..672436f 100644
+index dc6a0f5..48f6a5b 100644
 --- a/ssl/ssl_test.cc
 +++ b/ssl/ssl_test.cc
-@@ -13849,5 +13849,59 @@ TEST(SSLTest, SessionCrossContextCache) {
+@@ -13849,5 +13849,63 @@ TEST(SSLTest, SessionCrossContextCache) {
    EXPECT_FALSE(SSL_CTX_add_session(ctx_b.get(), session.get()));
  }
  
@@ -331,6 +335,10 @@ index dc6a0f5..672436f 100644
 +      EXPECT_EQ(alert, SSL_AD_ILLEGAL_PARAMETER);
 +      ERR_clear_error();
 +    }
++
++    // Parsing should fail because the first coefficient is >= kPrime:
++    // (0xff | (0x0f << 8)) = 4095 >= 3329.
++    // https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2
 +    std::vector<uint8_t> bad_kem(key.begin(), key.end());
 +    size_t ec_size = group == SSL_GROUP_SECP256R1_MLKEM768 ? 65 : 97;
 +    bad_kem[ec_size] = 0xff;
