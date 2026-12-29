@@ -1,0 +1,74 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index 9f16f98..cb31e34 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -846,6 +846,8 @@ OPENSSL_EXPORT uint32_t SSL_get_options(const SSL *ssl);
+ // this in explicit fallback retries, following the guidance in RFC 7507.
+ #define SSL_MODE_SEND_FALLBACK_SCSV 0x00000400L
+ 
++#define SSL_MODE_SEND_RENEGOTIATION_SCSV 0x00000800L
++
+ // SSL_CTX_set_mode enables all modes set in `mode` (which should be one or more
+ // of the `SSL_MODE_*` values, ORed together) in `ctx`. It returns a bitmask
+ // representing the resulting enabled modes.
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1c115b8..3323b85 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -4687,6 +4687,11 @@ bool ssl_add_clienthello_tlsext(SSL_HANDSHAKE *hs, CBB *out, CBB *out_encoded,
+         hs->record_size_limit == 0) {
+       continue;
+     }
++    if (kExtensions[i].value == TLSEXT_TYPE_renegotiate &&
++        ssl_should_send_renegotiation_scsv(hs, type)) {
++      hs->extensions.sent |= (1u << i);
++      continue;
++    }
+     const size_t len_before = CBB_len(&extensions);
+     if (custom_ech &&
+         kExtensions[i].value == TLSEXT_TYPE_encrypted_client_hello) {
+diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
+index 5a300f1..be2f192 100644
+--- a/ssl/handshake_client.cc
++++ b/ssl/handshake_client.cc
+@@ -85,6 +85,15 @@ static void ssl_get_client_disabled(const SSL_HANDSHAKE *hs,
+   }
+ }
+ 
++bool ssl_should_send_renegotiation_scsv(const SSL_HANDSHAKE *hs,
++                                        ssl_client_hello_type_t type) {
++  const SSLImpl *const ssl = hs->ssl;
++  return (ssl->mode & SSL_MODE_SEND_RENEGOTIATION_SCSV) &&
++         !(ssl->options & SSL_OP_NO_RENEGOTIATION) &&
++         !ssl->s3->initial_handshake_complete &&
++         hs->min_version < TLS1_3_VERSION && type != ssl_client_hello_inner;
++}
++
+ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
+                                          ssl_client_hello_type_t type) {
+   const SSLImpl *const ssl = hs->ssl;
+@@ -136,6 +145,11 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
+     }
+   }
+ 
++  if (ssl_should_send_renegotiation_scsv(hs, type) &&
++      !CBB_add_u16(&child, SSL_CIPHER_EMPTY_RENEGOTIATION_INFO_SCSV)) {
++    return false;
++  }
++
+   if (ssl->mode & SSL_MODE_SEND_FALLBACK_SCSV) {
+     if (!CBB_add_u16(&child, SSL_CIPHER_FALLBACK_SCSV)) {
+       return false;
+diff --git a/ssl/internal.h b/ssl/internal.h
+index db4d555..f0eda6a 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -2426,6 +2426,8 @@ bool ssl_verify_psk_binder(SSL_HANDSHAKE *hs, uint8_t *out_alert,
+ 
+ bool ssl_ext_pre_shared_key_add_serverhello(SSL_HANDSHAKE *hs, CBB *out);
+ 
++bool ssl_should_send_renegotiation_scsv(const SSL_HANDSHAKE *hs,
++                                        ssl_client_hello_type_t type);
+ 
+ // ssl_is_sct_list_valid does a shallow parse of the SCT list in `contents` and
+ // returns whether it's valid.
