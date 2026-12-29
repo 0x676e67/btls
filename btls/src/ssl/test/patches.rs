@@ -12,8 +12,9 @@ use foreign_types::ForeignTypeRef;
 use super::server::Server;
 use crate::ffi;
 use crate::ssl::{
-    with_ivecs, ErrorCode, ExtensionType, Opened, Sealed, SslContextBuilder, SslOptions, SslRef,
-    SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion, Tls13Cipher,
+    with_ivecs, ErrorCode, ExtensionType, Opened, Sealed, SslContextBuilder, SslMode, SslOptions,
+    SslRef, SslSession, SslSessionCacheMode, SslSignatureAlgorithm, SslStream, SslVersion,
+    Tls13Cipher,
 };
 
 type RecordHeaders = Arc<Mutex<Vec<[u8; 5]>>>;
@@ -601,6 +602,72 @@ fn record_size_limit_patch_keeps_configured_extension_position() {
             limit != 0,
             "limit {limit}"
         );
+    }
+}
+
+#[test]
+fn renegotiation_scsv_replaces_empty_extension() {
+    const RENEGOTIATION_SCSV: u16 = 0x00ff;
+    const FALLBACK_SCSV: u16 = 0x5600;
+
+    let tls12 = SslVersion::TLS1_2;
+    let tls13 = SslVersion::TLS1_3;
+    let scsv = SslMode::SEND_RENEGOTIATION_SCSV;
+    let none = SslOptions::empty();
+    let no_renegotiation = SslOptions::NO_RENEGOTIATION;
+    let cases = [
+        (tls12, tls12, SslMode::empty(), none, false, true, 1),
+        (tls12, tls13, SslMode::empty(), none, false, true, 1),
+        (tls12, tls12, scsv, none, true, false, 1),
+        (tls12, tls13, scsv, none, true, false, 1),
+        (tls13, tls13, scsv, none, false, false, 1),
+        (tls12, tls12, scsv, no_renegotiation, false, false, 0),
+    ];
+
+    let hello = Arc::new(Mutex::new(None));
+    let mut server = Server::builder();
+    server.expected_connections_count(cases.len());
+    server.ctx().set_select_certificate_callback({
+        let hello = Arc::clone(&hello);
+        move |client_hello| {
+            *hello.lock().unwrap() = Some((
+                u16_list(client_hello.ciphers()),
+                client_hello
+                    .get_extension(ExtensionType::RENEGOTIATE)
+                    .map(|extension| extension == [0]),
+            ));
+            Ok(())
+        }
+    });
+    let server = server.build();
+
+    for (min, max, mode, options, sends_scsv, sends_extension, secure) in cases {
+        let mut client = server.client_with_root_ca();
+        client.ctx().set_min_proto_version(Some(min)).unwrap();
+        client.ctx().set_max_proto_version(Some(max)).unwrap();
+        client.ctx().set_mode(mode);
+        client.ctx().set_options(options);
+        let stream = client.connect();
+
+        let case = format!("{min:?}..{max:?} {mode:?} {options:?}");
+        assert_eq!(stream.ssl().version2(), Some(max), "{case}");
+        assert_eq!(
+            unsafe { ffi::SSL_get_secure_renegotiation_support(stream.ssl().as_ptr()) },
+            secure,
+            "{case}"
+        );
+
+        let (ciphers, extension) = hello.lock().unwrap().take().unwrap();
+        assert_eq!(
+            ciphers
+                .iter()
+                .filter(|&&cipher| cipher == RENEGOTIATION_SCSV)
+                .count(),
+            usize::from(sends_scsv),
+            "{case}"
+        );
+        assert!(!ciphers.contains(&FALLBACK_SCSV), "{case}");
+        assert_eq!(extension, sends_extension.then_some(true), "{case}");
     }
 }
 

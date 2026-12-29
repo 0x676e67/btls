@@ -273,6 +273,9 @@ bitflags! {
         ///
         /// Do not use this unless you know what you're doing!
         const SEND_FALLBACK_SCSV = ffi::SSL_MODE_SEND_FALLBACK_SCSV as _;
+
+        #[cfg(not(feature = "fips"))]
+        const SEND_RENEGOTIATION_SCSV = ffi::SSL_MODE_SEND_RENEGOTIATION_SCSV as _;
     }
 }
 
