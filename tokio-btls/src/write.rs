@@ -35,10 +35,10 @@ pub(crate) const SEAL_STACK_LEN: usize = 17 * 1024;
 /// Seals `bufs` into records and writes them with as few transport writes as possible.
 ///
 /// BoringSSL seals records across slice boundaries straight into caller memory: on the stack
-/// for a write of at most `MAX_RECORD` bytes with nothing buffered, otherwise after the
-/// buffered records within the budget of [`WriteBuffer::seal`]; [`ssl_write_records`] handles
-/// what it declines. Once the transport refuses a record, the rest of the write is only buffered;
-/// only BoringSSL's own flush inside `SSL_write` ignores `blocked`.
+/// for small writes with nothing buffered, otherwise after the buffered records within the
+/// budget of [`WriteBuffer::seal`]. [`ssl_write_records`] handles what it declines. Once the
+/// transport refuses a record, the rest of the write is only buffered. Only BoringSSL's own
+/// flush inside `SSL_write` ignores `blocked`.
 ///
 /// Returns the plaintext consumed, `Ok(0)` only when `bufs` holds no bytes. Errors after sealing
 /// are dropped, as sealed bytes must not be resent; the next write reports them if they recur.
@@ -77,8 +77,8 @@ where
     write_buffered(s, bufs, total)
 }
 
-/// Seals `bufs` after the buffered records and drains them unless the transport is blocked, or
-/// writes them with [`ssl_write_records`] where BoringSSL declines.
+/// Seals `bufs` using the current record limits and drains any buffered records unless the
+/// transport is blocked. Falls back to [`ssl_write_records`] if BoringSSL declines.
 fn write_buffered<S>(
     s: &mut SslStreamCore<StreamWrapper<S>>,
     bufs: &[io::IoSlice<'_>],
@@ -88,18 +88,28 @@ where
     S: AsyncRead + AsyncWrite,
 {
     if let Some(limits) = s.ssl().seal_app_data_limits() {
-        // The buffer lives behind the BIO; move it out while the `SslRef` is borrowed mutably.
-        let mut write_buf = mem::take(&mut s.get_mut().write_buf);
-        let sealed = write_buf.seal(s.ssl_mut(), limits, bufs, total);
-        let wrapper = s.get_mut();
-        debug_assert!(wrapper.write_buf.is_empty(), "sealing wrote to the BIO");
-        wrapper.write_buf = write_buf;
+        // A frame header plus a full payload can still fit on the stack. The bound
+        // includes the overhead of every fragment and any pending handshake records.
+        let sealed = if (MAX_RECORD + 1..SEAL_STACK_LEN).contains(&total)
+            && s.get_ref().write_buf.is_empty()
+            && matches!(limits.sealed_len(total), Some(len) if len <= SEAL_STACK_LEN)
+        {
+            seal_on_stack(s, bufs, total)
+        } else {
+            // The buffer lives behind the BIO; move it out while the `SslRef` is borrowed mutably.
+            let mut write_buf = mem::take(&mut s.get_mut().write_buf);
+            let sealed = write_buf.seal(s.ssl_mut(), limits, bufs, total);
+            let wrapper = s.get_mut();
+            debug_assert!(wrapper.write_buf.is_empty(), "sealing wrote to the BIO");
+            wrapper.write_buf = write_buf;
+            sealed
+        };
         if let Some(n) = sealed? {
             let StreamWrapper {
                 transport,
                 write_buf,
                 ..
-            } = wrapper;
+            } = s.get_mut();
             write_buf.drain_unless_blocked(transport);
             return Ok(n);
         }
@@ -107,8 +117,7 @@ where
     ssl_write_records(s, bufs, total)
 }
 
-/// Seals a write of at most `MAX_RECORD` bytes on the stack and sends it with one transport
-/// write.
+/// Seals a small write on the stack and sends it with one transport write.
 ///
 /// If small send fragments split the write and not every record fits, the sealed ones are
 /// buffered for the caller to send with the rest. Returns `Ok(None)` if BoringSSL declines,

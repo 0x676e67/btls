@@ -659,6 +659,80 @@ async fn vectored_write_seals_full_records() {
     }
 }
 
+async fn check_stack_buffering(
+    client: &mut SslStream<Gate>,
+    server: &mut SslStream<DuplexStream>,
+    header_len: usize,
+    expect_stack: bool,
+) {
+    let header = vec![1; header_len];
+    let payload = vec![2; MAX_RECORD];
+    let bufs = [io::IoSlice::new(&header), io::IoSlice::new(&payload)];
+    client.get_mut().budget = MAX_RECORD;
+    let n = client.write_vectored(&bufs).await.unwrap();
+    assert_eq!(n, header_len + payload.len());
+
+    // A short write from the stack allocates only for the unsent tail.
+    let buffered = &client.0.get_ref().write_buf;
+    assert!(!buffered.is_empty());
+    assert_eq!(buffered.capacity() < MAX_RECORD, expect_stack);
+
+    client.get_mut().budget = usize::MAX;
+    client.flush().await.unwrap();
+    let mut received = vec![0; n];
+    server.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, [&header[..], &payload].concat());
+}
+
+#[tokio::test]
+async fn vectored_write_uses_the_stack_when_both_records_fit() {
+    if btls::fips::enabled() {
+        return; // FIPS uses SSL_write.
+    }
+    for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+        let (mut client, mut server) = tls_pair_with(version, None).await;
+        let limits = client.ssl().seal_app_data_limits().unwrap();
+
+        // A frame header and a full payload span two TLS records.
+        let room = SEAL_STACK_LEN - MAX_RECORD - 2 * limits.record_overhead();
+        for header_len in [9, room, room + 1] {
+            check_stack_buffering(&mut client, &mut server, header_len, header_len <= room).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn vectored_write_stack_limit_includes_fragments_and_key_update_ack() {
+    const FRAGMENT: usize = 512;
+
+    if btls::fips::enabled() {
+        return; // FIPS uses SSL_write.
+    }
+
+    for extra in [0, 1] {
+        let (mut client, mut server) = tls_pair_with(SslVersion::TLS1_3, Some(FRAGMENT)).await;
+        queue_key_update_ack(&mut client, &mut server).await;
+        let limits = client.ssl().seal_app_data_limits().unwrap();
+        assert_eq!(limits.max_fragment(), FRAGMENT);
+        assert!(limits.pending_len() > 0);
+
+        // After the ack, the header and payload span 32 full fragments and a tail.
+        let fragments = MAX_RECORD / FRAGMENT + 1;
+        let overhead = limits.pending_len() + fragments * limits.record_overhead();
+        let wire_len = SEAL_STACK_LEN + extra;
+        let header_len = wire_len - overhead - MAX_RECORD;
+        assert!((1..=FRAGMENT).contains(&header_len));
+        assert_eq!(limits.sealed_len(MAX_RECORD + header_len), Some(wire_len));
+
+        check_stack_buffering(&mut client, &mut server, header_len, extra == 0).await;
+        let wire = &client.get_ref().tap;
+        assert_eq!(wire.len(), wire_len);
+        let records = records(wire);
+        assert_eq!(records.len(), 1 + fragments);
+        assert_eq!(records[0].1, limits.pending_len());
+    }
+}
+
 #[tokio::test]
 async fn small_write_is_one_transport_write() {
     let (mut client, mut server) = tls_pair().await;
@@ -759,6 +833,18 @@ async fn first_server_write_carries_tickets() {
     assert!(tickets.load(Ordering::Relaxed) > 0);
 }
 
+async fn queue_key_update_ack(client: &mut SslStream<Gate>, server: &mut SslStream<DuplexStream>) {
+    // SAFETY: `server.ssl()` is a live `SSL`.
+    let requested = unsafe {
+        btls_sys::SSL_key_update(server.ssl().as_ptr(), btls_sys::SSL_KEY_UPDATE_REQUESTED)
+    };
+    assert_eq!(requested, 1);
+    server.write_all(b"ping").await.unwrap();
+    let mut buf = [0; 4];
+    client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+}
+
 #[tokio::test]
 async fn key_update_ack_from_a_read_goes_out_first() {
     /// Pending handshake bytes, or `None` where sealing is unavailable.
@@ -789,14 +875,7 @@ async fn key_update_ack_from_a_read_goes_out_first() {
             assert!(matches!(res, Poll::Ready(Ok(n)) if n == early.len()));
         }
 
-        // SAFETY: `server.ssl()` is a live `SSL`.
-        let requested = unsafe {
-            btls_sys::SSL_key_update(server.ssl().as_ptr(), btls_sys::SSL_KEY_UPDATE_REQUESTED)
-        };
-        assert_eq!(requested, 1);
-        server.write_all(b"ping").await.unwrap();
-        let mut buf = [0; 4];
-        client.read_exact(&mut buf).await.unwrap();
+        queue_key_update_ack(&mut client, &mut server).await;
         assert!(pending(client.ssl()).is_none_or(|len| len > 0));
 
         if !late.is_empty() {
