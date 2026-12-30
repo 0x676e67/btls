@@ -1,0 +1,356 @@
+diff --git a/crypto/obj/obj_dat.h b/crypto/obj/obj_dat.h
+index 8562090..839e895 100644
+--- a/crypto/obj/obj_dat.h
++++ b/crypto/obj/obj_dat.h
+@@ -16,7 +16,7 @@
+ 
+ 
+ BSSL_NAMESPACE_BEGIN
+-#define NUM_NID 985
++#define NUM_NID 987
+ 
+ static const uint8_t kObjectData[] = {
+     /* NID_rsadsi */
+@@ -8884,6 +8884,10 @@ static const ASN1_OBJECT kObjects[NUM_NID] = {
+     {"ffdhe2048", "ffdhe2048", NID_ffdhe2048, 0, NULL, 0},
+     {"ffdhe3072", "ffdhe3072", NID_ffdhe3072, 0, NULL, 0},
+     {"KxDHE", "kx-dhe", NID_kx_dhe, 0, NULL, 0},
++    {"SecP256r1MLKEM768", "SecP256r1MLKEM768", NID_SecP256r1MLKEM768, 0, NULL,
++     0},
++    {"SecP384r1MLKEM1024", "SecP384r1MLKEM1024", NID_SecP384r1MLKEM1024, 0,
++     NULL, 0},
+ };
+ 
+ static const uint16_t kNIDsInShortNameOrder[] = {
+@@ -9081,6 +9085,8 @@ static const uint16_t kNIDsInShortNameOrder[] = {
+     100 /* SN */,
+     16 /* ST */,
+     143 /* SXNetID */,
++    985 /* SecP256r1MLKEM768 */,
++    986 /* SecP384r1MLKEM1024 */,
+     458 /* UID */,
+     972 /* X-Wing */,
+     948 /* X25519 */,
+@@ -9968,6 +9974,8 @@ static const uint16_t kNIDsInLongNameOrder[] = {
+     981 /* SLH-DSA-SHA2-128s-WITH-SHA256 */,
+     980 /* SLH-DSA-SHAKE-256f */,
+     387 /* SNMPv2 */,
++    985 /* SecP256r1MLKEM768 */,
++    986 /* SecP384r1MLKEM1024 */,
+     512 /* Secure Electronic Transactions */,
+     386 /* Security */,
+     394 /* Selected Attribute Types */,
+diff --git a/crypto/obj/obj_mac.num b/crypto/obj/obj_mac.num
+index cf0fcbf..15d0a21 100644
+--- a/crypto/obj/obj_mac.num
++++ b/crypto/obj/obj_mac.num
+@@ -969,3 +969,5 @@ SLH_DSA_SHA2_128s_WITH_SHA256		981
+ ffdhe2048		982
+ ffdhe3072		983
+ kx_dhe		984
++SecP256r1MLKEM768		985
++SecP384r1MLKEM1024		986
+diff --git a/crypto/obj/objects.txt b/crypto/obj/objects.txt
+index d4c62bb..6c719fb 100644
+--- a/crypto/obj/objects.txt
++++ b/crypto/obj/objects.txt
+@@ -1345,6 +1345,8 @@ secg-scheme 14 3 : dhSinglePass-cofactorDH-sha512kdf-scheme
+  : X25519Kyber768Draft00
+  : P256Kyber768Draft00
+  : X25519MLKEM768
++ : SecP256r1MLKEM768
++ : SecP384r1MLKEM1024
+ 
+ # NIDs for finite-field Diffie-Hellman groups in TLS (no corresponding OIDs).
+  : ffdhe2048
+diff --git a/include/openssl/nid.h b/include/openssl/nid.h
+index 8f45c6a..16cc638 100644
+--- a/include/openssl/nid.h
++++ b/include/openssl/nid.h
+@@ -5566,6 +5566,12 @@ extern "C" {
+ #define LN_kx_dhe "kx-dhe"
+ #define NID_kx_dhe 984
+ 
++#define SN_SecP256r1MLKEM768 "SecP256r1MLKEM768"
++#define NID_SecP256r1MLKEM768 985
++
++#define SN_SecP384r1MLKEM1024 "SecP384r1MLKEM1024"
++#define NID_SecP384r1MLKEM1024 986
++
+ 
+ #if defined(__cplusplus)
+ } /* extern C */
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index 9f16f98..1bd189a 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -2868,7 +2868,9 @@ OPENSSL_EXPORT size_t SSL_CTX_get_num_tickets(const SSL_CTX *ctx);
+ #define SSL_GROUP_SECP384R1 24
+ #define SSL_GROUP_SECP521R1 25
+ #define SSL_GROUP_X25519 29
++#define SSL_GROUP_SECP256R1_MLKEM768 0x11eb
+ #define SSL_GROUP_X25519_MLKEM768 0x11ec
++#define SSL_GROUP_SECP384R1_MLKEM1024 0x11ed
+ #define SSL_GROUP_X25519_KYBER768_DRAFT00 0x6399
+ #define SSL_GROUP_MLKEM1024 0x0202
+ #define SSL_GROUP_P256_KYBER768_DRAFT00 0xfe32
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1c115b8..2b8b8c7 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -112,6 +112,8 @@ static bool is_post_quantum_group(uint16_t id) {
+     case SSL_GROUP_P256_KYBER768_DRAFT00:
+     case SSL_GROUP_X25519_MLKEM768:
+     case SSL_GROUP_MLKEM1024:
++    case SSL_GROUP_SECP256R1_MLKEM768:
++    case SSL_GROUP_SECP384R1_MLKEM1024:
+       return true;
+     default:
+       return false;
+diff --git a/ssl/internal.h b/ssl/internal.h
+index db4d555..d829054 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -989,7 +989,7 @@ struct NamedGroup {
+ Span<const NamedGroup> NamedGroups();
+ 
+ // kNumNamedGroups is the number of supported groups.
+-constexpr size_t kNumNamedGroups = 10u;
++constexpr size_t kNumNamedGroups = 12u;
+ 
+ // DefaultSupportedGroupIds returns the list of IDs for the default groups that
+ // are supported when the caller hasn't explicitly configured supported groups.
+diff --git a/ssl/ssl_key_share.cc b/ssl/ssl_key_share.cc
+index 6dc9f8f..7f87f02 100644
+--- a/ssl/ssl_key_share.cc
++++ b/ssl/ssl_key_share.cc
+@@ -758,6 +758,139 @@ class MLKEM1024KeyShare : public SSLKeyShare {
+   MLKEM1024_private_key private_key_;
+ };
+ 
++struct SecP256r1MLKEM768Params {
++  using PublicKey = MLKEM768_public_key;
++  using PrivateKey = MLKEM768_private_key;
++  static constexpr uint16_t kGroupID = SSL_GROUP_SECP256R1_MLKEM768;
++  static constexpr uint16_t kECGroupID = SSL_GROUP_SECP256R1;
++  static constexpr size_t kECPointLen = 65;
++  static constexpr size_t kPublicKeyLen = MLKEM768_PUBLIC_KEY_BYTES;
++  static constexpr size_t kCiphertextLen = MLKEM768_CIPHERTEXT_BYTES;
++  static const EC_GROUP *ECGroup() { return EC_group_p256(); }
++  static void GenerateKey(uint8_t *out_public, PrivateKey *out_private) {
++    MLKEM768_generate_key(out_public, nullptr, out_private);
++  }
++  static bool ParsePublicKey(PublicKey *out, CBS *in) {
++    return MLKEM768_parse_public_key(out, in);
++  }
++  static void EncapKey(uint8_t *out_ciphertext, uint8_t *out_secret,
++                       const PublicKey *key) {
++    MLKEM768_encap(out_ciphertext, out_secret, key);
++  }
++  static bool DecapKey(uint8_t *out_secret, const uint8_t *ciphertext,
++                       const PrivateKey *key) {
++    return MLKEM768_decap(out_secret, ciphertext, kCiphertextLen, key);
++  }
++};
++
++struct SecP384r1MLKEM1024Params {
++  using PublicKey = MLKEM1024_public_key;
++  using PrivateKey = MLKEM1024_private_key;
++  static constexpr uint16_t kGroupID = SSL_GROUP_SECP384R1_MLKEM1024;
++  static constexpr uint16_t kECGroupID = SSL_GROUP_SECP384R1;
++  static constexpr size_t kECPointLen = 97;
++  static constexpr size_t kPublicKeyLen = MLKEM1024_PUBLIC_KEY_BYTES;
++  static constexpr size_t kCiphertextLen = MLKEM1024_CIPHERTEXT_BYTES;
++  static const EC_GROUP *ECGroup() { return EC_group_p384(); }
++  static void GenerateKey(uint8_t *out_public, PrivateKey *out_private) {
++    MLKEM1024_generate_key(out_public, nullptr, out_private);
++  }
++  static bool ParsePublicKey(PublicKey *out, CBS *in) {
++    return MLKEM1024_parse_public_key(out, in);
++  }
++  static void EncapKey(uint8_t *out_ciphertext, uint8_t *out_secret,
++                       const PublicKey *key) {
++    MLKEM1024_encap(out_ciphertext, out_secret, key);
++  }
++  static bool DecapKey(uint8_t *out_secret, const uint8_t *ciphertext,
++                       const PrivateKey *key) {
++    return MLKEM1024_decap(out_secret, ciphertext, kCiphertextLen, key);
++  }
++};
++
++// RFC 10024, Sections 4.1-4.3 (Client Share, Server Share, Shared Secret):
++//   SecP256r1MLKEM768, SecP384r1MLKEM1024: ECDHE || ML-KEM
++//   X25519MLKEM768:                        ML-KEM || X25519
++// https://www.rfc-editor.org/rfc/rfc10024.html#section-4
++template <typename Params>
++class NistMLKEMKeyShare : public SSLKeyShare {
++ public:
++  NistMLKEMKeyShare() : ec_(Params::ECGroup(), Params::kECGroupID) {}
++
++  uint16_t GroupID() const override { return Params::kGroupID; }
++
++  bool Generate(CBB *out) override {
++    uint8_t mlkem_public_key[Params::kPublicKeyLen];
++    Params::GenerateKey(mlkem_public_key, &mlkem_private_key_);
++    return ec_.Generate(out) &&
++           CBB_add_bytes(out, mlkem_public_key, sizeof(mlkem_public_key));
++  }
++
++  bool Encap(CBB *out_ciphertext, Array<uint8_t> *out_secret,
++             uint8_t *out_alert, Span<const uint8_t> peer_key) override {
++    *out_alert = SSL_AD_INTERNAL_ERROR;
++    CBS peer_key_cbs = peer_key, peer_ec_cbs;
++    typename Params::PublicKey peer_mlkem_pub;
++    if (!CBS_get_bytes(&peer_key_cbs, &peer_ec_cbs, Params::kECPointLen) ||
++        !Params::ParsePublicKey(&peer_mlkem_pub, &peer_key_cbs) ||
++        CBS_len(&peer_key_cbs) != 0) {
++      *out_alert = SSL_AD_ILLEGAL_PARAMETER;
++      OPENSSL_PUT_ERROR(SSL, SSL_R_BAD_ECPOINT);
++      return false;
++    }
++
++    Array<uint8_t> ec_secret, secret;
++    if (!ec_.Encap(out_ciphertext, &ec_secret, out_alert, peer_ec_cbs) ||
++        !secret.InitForOverwrite(ec_secret.size() +
++                                 MLKEM_SHARED_SECRET_BYTES)) {
++      return false;
++    }
++    OPENSSL_memcpy(secret.data(), ec_secret.data(), ec_secret.size());
++
++    uint8_t mlkem_ciphertext[Params::kCiphertextLen];
++    Params::EncapKey(mlkem_ciphertext, secret.data() + ec_secret.size(),
++                     &peer_mlkem_pub);
++    if (!CBB_add_bytes(out_ciphertext, mlkem_ciphertext,
++                       sizeof(mlkem_ciphertext))) {
++      return false;
++    }
++    *out_secret = std::move(secret);
++    return true;
++  }
++
++  bool Decap(Array<uint8_t> *out_secret, uint8_t *out_alert,
++             Span<const uint8_t> ciphertext) override {
++    *out_alert = SSL_AD_INTERNAL_ERROR;
++    if (ciphertext.size() != Params::kECPointLen + Params::kCiphertextLen) {
++      *out_alert = SSL_AD_ILLEGAL_PARAMETER;
++      OPENSSL_PUT_ERROR(SSL, SSL_R_BAD_ECPOINT);
++      return false;
++    }
++
++    Array<uint8_t> ec_secret, secret;
++    if (!ec_.Decap(&ec_secret, out_alert,
++                   ciphertext.first(Params::kECPointLen)) ||
++        !secret.InitForOverwrite(ec_secret.size() +
++                                 MLKEM_SHARED_SECRET_BYTES)) {
++      return false;
++    }
++    OPENSSL_memcpy(secret.data(), ec_secret.data(), ec_secret.size());
++    if (!Params::DecapKey(secret.data() + ec_secret.size(),
++                          ciphertext.data() + Params::kECPointLen,
++                          &mlkem_private_key_)) {
++      *out_alert = SSL_AD_ILLEGAL_PARAMETER;
++      OPENSSL_PUT_ERROR(SSL, SSL_R_BAD_ECPOINT);
++      return false;
++    }
++    *out_secret = std::move(secret);
++    return true;
++  }
++
++ private:
++  ECKeyShare ec_;
++  typename Params::PrivateKey mlkem_private_key_;
++};
++
+ constexpr NamedGroup kNamedGroups[] = {
+     {NID_X9_62_prime256v1, SSL_GROUP_SECP256R1, "P-256", "prime256v1"},
+     {NID_secp384r1, SSL_GROUP_SECP384R1, "P-384", "secp384r1"},
+@@ -771,6 +904,10 @@ constexpr NamedGroup kNamedGroups[] = {
+      "P256Kyber768Draft00", "P256Kyber768D00"},
+     {NID_ffdhe2048, SSL_GROUP_FFDHE2048, "dhe2048", "ffdhe2048"},
+     {NID_ffdhe3072, SSL_GROUP_FFDHE3072, "dhe3072", "ffdhe3072"},
++    {NID_SecP256r1MLKEM768, SSL_GROUP_SECP256R1_MLKEM768, "SecP256r1MLKEM768",
++     ""},
++    {NID_SecP384r1MLKEM1024, SSL_GROUP_SECP384R1_MLKEM1024,
++     "SecP384r1MLKEM1024", ""},
+ };
+ 
+ static_assert(std::size(kNamedGroups) == kNumNamedGroups,
+@@ -807,6 +944,10 @@ UniquePtr<SSLKeyShare> SSLKeyShare::Create(uint16_t group_id) {
+       return MakeUnique<X25519Kyber768KeyShare>();
+     case SSL_GROUP_MLKEM1024:
+       return MakeUnique<MLKEM1024KeyShare>();
++    case SSL_GROUP_SECP256R1_MLKEM768:
++      return MakeUnique<NistMLKEMKeyShare<SecP256r1MLKEM768Params>>();
++    case SSL_GROUP_SECP384R1_MLKEM1024:
++      return MakeUnique<NistMLKEMKeyShare<SecP384r1MLKEM1024Params>>();
+     case SSL_GROUP_P256_KYBER768_DRAFT00:
+       return MakeUnique<P256Kyber768Draft00KeyShare>();
+     case SSL_GROUP_FFDHE2048: {
+diff --git a/ssl/ssl_test.cc b/ssl/ssl_test.cc
+index dc6a0f5..48f6a5b 100644
+--- a/ssl/ssl_test.cc
++++ b/ssl/ssl_test.cc
+@@ -13849,5 +13849,63 @@ TEST(SSLTest, SessionCrossContextCache) {
+   EXPECT_FALSE(SSL_CTX_add_session(ctx_b.get(), session.get()));
+ }
+ 
++TEST(SSLTest, NistMLKEMRejectsMalformedKeyShares) {
++  for (auto group : {SSL_GROUP_SECP256R1_MLKEM768,
++                     SSL_GROUP_SECP384R1_MLKEM1024}) {
++    auto client = SSLKeyShare::Create(group);
++    auto server = SSLKeyShare::Create(group);
++    ASSERT_TRUE(client);
++    ASSERT_TRUE(server);
++    ScopedCBB public_key, ciphertext;
++    ASSERT_TRUE(CBB_init(public_key.get(), 2048));
++    ASSERT_TRUE(CBB_init(ciphertext.get(), 2048));
++    ASSERT_TRUE(client->Generate(public_key.get()));
++    Span<const uint8_t> key(CBB_data(public_key.get()), CBB_len(public_key.get()));
++    Array<uint8_t> server_secret, client_secret;
++    uint8_t alert;
++    ASSERT_TRUE(server->Encap(ciphertext.get(), &server_secret, &alert, key));
++    Span<const uint8_t> ct(CBB_data(ciphertext.get()), CBB_len(ciphertext.get()));
++    ASSERT_TRUE(client->Decap(&client_secret, &alert, ct));
++    EXPECT_EQ(Bytes(server_secret), Bytes(client_secret));
++    for (int change : {-1, 1, 0}) {
++      std::vector<uint8_t> bad_key(key.begin(), key.end());
++      std::vector<uint8_t> bad_ct(ct.begin(), ct.end());
++      if (change == -1) {
++        bad_key.pop_back();
++        bad_ct.pop_back();
++      } else if (change == 1) {
++        bad_key.push_back(0);
++        bad_ct.push_back(0);
++      } else {
++        bad_key[0] = 0;
++        bad_ct[0] = 0;
++      }
++      auto peer = SSLKeyShare::Create(group);
++      ScopedCBB output;
++      ASSERT_TRUE(CBB_init(output.get(), 2048));
++      EXPECT_FALSE(peer->Encap(output.get(), &server_secret, &alert, bad_key));
++      EXPECT_EQ(alert, SSL_AD_ILLEGAL_PARAMETER);
++      ERR_clear_error();
++      EXPECT_FALSE(client->Decap(&client_secret, &alert, bad_ct));
++      EXPECT_EQ(alert, SSL_AD_ILLEGAL_PARAMETER);
++      ERR_clear_error();
++    }
++
++    // Parsing should fail because the first coefficient is >= kPrime:
++    // (0xff | (0x0f << 8)) = 4095 >= 3329.
++    // https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2
++    std::vector<uint8_t> bad_kem(key.begin(), key.end());
++    size_t ec_size = group == SSL_GROUP_SECP256R1_MLKEM768 ? 65 : 97;
++    bad_kem[ec_size] = 0xff;
++    bad_kem[ec_size + 1] |= 0x0f;
++    auto peer = SSLKeyShare::Create(group);
++    ScopedCBB output;
++    ASSERT_TRUE(CBB_init(output.get(), 2048));
++    EXPECT_FALSE(peer->Encap(output.get(), &server_secret, &alert, bad_kem));
++    EXPECT_EQ(alert, SSL_AD_ILLEGAL_PARAMETER);
++    ERR_clear_error();
++  }
++}
++
+ }  // namespace
+ BSSL_NAMESPACE_END
