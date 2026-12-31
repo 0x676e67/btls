@@ -21,6 +21,7 @@ use crate::x509::{X509Ref, X509};
 use std::net::IpAddr;
 
 use super::callbacks::raw_client_session;
+use super::verify_cache::{VerifyPeer, VERIFY_CACHE_ENABLED_INDEX, VERIFY_PEER_INDEX};
 use super::{MidHandshakeSslStream, SESSION_CTX_INDEX};
 
 pub(super) static CLIENT_SESSION_INDEX: LazyLock<Index<SslContext, ClientSessionCallback>> =
@@ -408,6 +409,24 @@ impl ConnectConfiguration {
             setup_verify_hostname(&mut self.ssl, domain)?;
         }
 
+        let caches_verify = self
+            .ssl
+            .ex_data(*SESSION_CTX_INDEX)
+            .is_some_and(|context| context.ex_data(*VERIFY_CACHE_ENABLED_INDEX).is_some());
+        if caches_verify
+            && !matches!(
+                self.ssl.ex_data(*VERIFY_PEER_INDEX),
+                Some(VerifyPeer::Custom)
+            )
+        {
+            let peer = if self.verify_hostname {
+                VerifyPeer::Host(domain.into())
+            } else {
+                VerifyPeer::SkipHostname
+            };
+            self.ssl.set_ex_data(*VERIFY_PEER_INDEX, peer);
+        }
+
         let reports_sessions = self
             .ssl
             .ex_data(*SESSION_CTX_INDEX)
@@ -623,7 +642,7 @@ impl DerefMut for SslAcceptorBuilder {
 fn setup_verify_hostname(ssl: &mut SslRef, domain: &str) -> Result<(), ErrorStack> {
     use crate::x509::verify::X509CheckFlags;
 
-    let param = ssl.param_mut();
+    let param = ssl.verify_param_mut_unchecked();
     param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
     match domain.parse() {
         Ok(ip) => param.set_ip(ip),
